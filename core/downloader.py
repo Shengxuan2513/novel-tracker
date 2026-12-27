@@ -5,10 +5,8 @@ Orchestrates MasterProbe, FallbackRouter, HeuristicExtractor, and RegexCleaningP
 
 import asyncio
 import os
-from typing import List, Optional, Tuple
-from urllib.parse import quote
+from typing import Optional, Tuple
 import httpx
-from bs4 import BeautifulSoup
 
 from core.exceptions import DataIncompleteError, SourceExhaustedError
 from core.heuristic_extractor import HeuristicExtractor
@@ -20,7 +18,7 @@ from core.safe_publish import publish_outputs, capture_states
 from pathlib import Path
 import re
 from core.paths import downloads_dir
-from core.catalog_quality import assess_catalog
+from core.catalog_quality import assess_catalog, matches_book
 from core.export_guard import check_existing_exports
 
 
@@ -113,6 +111,10 @@ class NovelDownloader:
         print(f"📡 [MasterProbe] 正在探测目录元数据: {catalog_url} ...")
         chapters = await self.probe.probe_catalog(catalog_url)
 
+        metadata = self.probe.metadata
+        if metadata.get("title") and not matches_book(metadata, novel_name):
+            raise ValueError("指定的目录与书名不一致，未写入文件。")
+        author = metadata.get("author") or "未知"
         if not chapters:
             print(f"⚠️ [MasterProbe] 未能从 {catalog_url} 获取到章节元数据。")
             return None
@@ -138,7 +140,7 @@ class NovelDownloader:
         results = []
         fallback_count = 0
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
             tasks = [
                 self.fetch_single_chapter(client, novel_name, ch, semaphore)
                 for ch in chapters_to_download
@@ -166,12 +168,12 @@ class NovelDownloader:
         if partial:
             output_file_path = os.path.splitext(output_file_path)[0] + "（未完整）.txt"
             print(f"⚠️ 部分完成：暂缺 {failures} 章，缺号 {quality.missing} 个，重号 {quality.repeated} 个，已另存。")
-        check_existing_exports([output_file_path], novel_name, "", len(results))
+        check_existing_exports([output_file_path], novel_name, author, len(results))
         expected = {str(Path(output_file_path).resolve()): initial.get(str(Path(output_file_path).resolve()))}
 
         with publish_outputs([output_file_path], expected=expected) as staged:
             with open(staged[str(Path(output_file_path).resolve())], "w", encoding="utf-8") as f:
-                f.write(f"《{novel_name}》\n\n")
+                f.write(f"《{novel_name}》\n作者：{author}\n")
                 label = "未完整，含暂缺章节" if partial else "正文导出版"
                 f.write(f"【{label}】共 {len(results)} 章\n")
                 f.write(f"主索引源: {catalog_url}\n")

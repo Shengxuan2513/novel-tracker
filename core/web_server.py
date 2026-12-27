@@ -12,7 +12,10 @@ from datetime import datetime
 from typing import Optional
 from aiohttp import web
 
-from core.tracker import NovelTracker
+from core.tracker import BookAuthorConflict, NovelTracker
+from core.json_store import InvalidRecordFile
+from core.parser import SPECIAL_CHAPTERS
+from core.catalog_quality import known_author, matches_book
 from sources.manager import SourceManager
 from core.notifier import Notifier
 from core.universal_engine import UniversalNovelExtractor
@@ -408,6 +411,10 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                         <button class="btn btn-primary" id="btn-start-extract" onclick="startExtract()"><i class="fa fa-play"></i> 开始提取</button>
                     </div>
                 </div>
+                <div class="form-group">
+                    <label class="form-label" for="extract-author">作者（选填，区分同名作品）</label>
+                    <input type="text" id="extract-author" maxlength="100" class="form-control" placeholder="填写后仅使用作者匹配的目录">
+                </div>
                 <div class="checkbox-group">
                     <label class="checkbox-label"><input type="checkbox" id="fmt-epub" checked> 导出标准 EPUB3 电子书</label>
                     <label class="checkbox-label"><input type="checkbox" id="fmt-txt" checked> 导出排版 TXT 纯文本</label>
@@ -640,6 +647,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         target: target,
+                        author: document.getElementById("extract-author").value.trim(),
                         formats: formats,
                         start: start,
                         limit: limit
@@ -671,8 +679,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             container.innerHTML = '<div style="color: var(--text-muted); font-size: 13px;">正在加载书架...</div>';
             try {
                 const res = await fetch('/api/bookshelf');
-                if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
                 const data = await res.json();
+                if (!res.ok) throw new Error(data.message || res.statusText);
                 if (!data.books || data.books.length === 0) {
                     container.innerHTML = '<div style="color: var(--text-muted); font-size: 13px;">书架空空如也，快在上方添加一本吧！</div>';
                     return;
@@ -682,7 +690,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                     if (b.gap_chapters === 0) {
                         gapBadge = '<span class="badge" style="background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4);"><i class="fa fa-check-circle"></i> 已与官方同步</span>';
                     } else if (b.gap_chapters > 0) {
-                        gapBadge = `<span class="badge" style="background: rgba(249, 115, 22, 0.2); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.4);"><i class="fa fa-clock-o"></i> 开放源落后 ${escapeHtml(b.gap_chapters)} 章 (VIP连载中)</span>`;
+                        gapBadge = `<span class="badge" style="background: rgba(249, 115, 22, 0.2); color: #fb923c; border: 1px solid rgba(249, 115, 22, 0.4);"><i class="fa fa-clock-o"></i> 开放源落后 ${escapeHtml(b.gap_chapters)} 章</span>`;
                     }
                     return `
                         <div class="book-card">
@@ -693,7 +701,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                             <div class="book-meta">
                                 <div style="margin-bottom: 6px; background: rgba(0,0,0,0.25); padding: 8px 10px; border-radius: 8px;">
                                     <div style="font-size: 11px; color: #fbbf24; margin-bottom: 2px;"><i class="fa fa-star"></i> <strong>官方正版最新:</strong></div>
-                                    <div style="font-size: 13px; color: #fef08a; font-weight: 600;">${escapeHtml(b.official_chapter || '同步中...')}</div>
+                                    <div style="font-size: 13px; color: #fef08a; font-weight: 600;">${escapeHtml(b.official_chapter || '暂无可核实的官方进度')}</div>
                                     <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">来源: ${escapeHtml(b.official_source || '官方平台')}</div>
                                 </div>
                                 <div style="margin-bottom: 6px; background: rgba(0,0,0,0.25); padding: 8px 10px; border-radius: 8px;">
@@ -707,7 +715,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                                 </div>
                             </div>
                             <div class="book-actions" style="margin-top: 10px; display: flex; gap: 8px;">
-                                <button class="btn btn-primary" style="padding: 6px 12px; font-size: 12px; flex: 1;" data-action="extract" data-book="${escapeHtml(b.name)}"><i class="fa fa-download"></i> 导出全本</button>
+                                <button class="btn btn-primary" style="padding: 6px 12px; font-size: 12px; flex: 1;" data-action="extract" data-author="${escapeHtml(b.author || '')}" data-book="${escapeHtml(b.name)}"><i class="fa fa-download"></i> 导出全本</button>
                                 <button class="btn btn-secondary" style="padding: 6px 10px; font-size: 12px;" data-action="relay"><i class="fa fa-shield"></i> 抗盾接力</button>
                             </div>
                         </div>
@@ -741,13 +749,16 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         async function checkAllUpdates() {
             showToast('正在检查书架更新...');
             try {
-                await postJSON('/api/bookshelf/check', {});
-                showToast('检查完成。');
+                const result = await postJSON('/api/bookshelf/check', {});
+                showToast('发现 ' + result.updates + ' 本更新，' + result.unavailable.length + ' 本未能核实。');
                 await loadBookshelf();
             } catch (error) { showToast(error.message); }
         }
 
-        function extractDirectly(name) {
+        function extractDirectly(name, author) {
+            document.getElementById('extract-author').value = author && author !== '未知' ? author : '';
+            document.getElementById('extract-start').value = '1';
+            document.getElementById('extract-limit').value = '';
             document.getElementById('extract-target').value = name;
             switchTab('tab-extract');
             startExtract();
@@ -821,7 +832,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 const button = event.target.closest('button[data-action]');
                 if (!button) return;
                 if (button.dataset.action === 'remove') removeFollow(button.dataset.book);
-                if (button.dataset.action === 'extract') extractDirectly(button.dataset.book);
+                if (button.dataset.action === 'extract') extractDirectly(button.dataset.book, button.dataset.author);
                 if (button.dataset.action === 'relay') switchTab('tab-relay');
             });
         });
@@ -855,153 +866,102 @@ class WebApp:
             formatted_books.append({
                 "name": b.get("book_name", ""),
                 "author": b.get("author", "未知"),
-                "official_chapter": b.get("official_chapter", b.get("last_known_chapter", "暂无数据")),
-                "official_source": b.get("official_source", "官方首发站"),
+                "official_chapter": b.get("official_chapter", ""),
+                "official_source": b.get("official_source", ""),
                 "official_url": b.get("official_url", ""),
-                "official_time": b.get("official_time", "正版连载中"),
+                "official_time": b.get("official_time", ""),
                 "crawlable_chapter": b.get("crawlable_chapter", b.get("last_known_chapter", "暂无数据")),
                 "crawlable_source": b.get("crawlable_source", b.get("source_name", "全网聚合")),
                 "last_known_chapter_title": b.get("last_known_chapter", "暂无数据"),
                 "source_name": b.get("source_name", "全网聚合"),
-                "gap_chapters": b.get("gap_chapters", 0) if b.get("official_chapter") and b.get("crawlable_chapter") else None,
+                "gap_chapters": (b.get("gap_chapters", 0)
+                                 if b.get("official_chapter_num", 0) >= b.get("crawlable_chapter_num", 0) > 0
+                                 else None),
                 "last_checked": b.get("last_checked_at", "尚未检查")
             })
         return web.json_response({"books": formatted_books})
 
-    async def handle_add_bookshelf(self, request: web.Request) -> web.Response:
-        data = await self._json_object(request)
-        name = self._book_name(data)
-        if name:
-            # 1. Concurrent official probe
-            off_task = asyncio.create_task(self.official_prober.probe(name))
+    async def _available_chapter(self, name, author):
+        cached = self.source_cache.get(name) or {}
+        if cached.get("catalog_url"):
+            try:
+                meta, rows = await self.catalog_extractor.discover_catalog(cached["catalog_url"])
+            except Exception:
+                rows = []
+            expected_author = author if known_author(author) else cached.get("author")
+            numbered = [r for r in rows if r[3] > 0 and r[3] not in SPECIAL_CHAPTERS.values()]
+            if numbered and matches_book(meta, name, expected_author):
+                _, title, url, number = max(numbered, key=lambda r: r[3])
+                return meta.get("author", "未知"), {
+                    "crawlable_chapter": title, "crawlable_chapter_num": number,
+                    "crawlable_source": cached.get("source_name", "全网聚合"),
+                    "catalog_url": cached["catalog_url"], "url": url,
+                }
 
-            # 2. Probe crawlable source
-            author = "未知"
-            c_chap = ""
-            c_num = 0.0
-            c_url = ""
-            c_src = "全网聚合"
-            cat_url = ""
+        best, _ = await self.sources_manager.search_novel(name)
+        if not best or best.latest_chapter_num in SPECIAL_CHAPTERS.values():
+            return "未知", {}
+        found = getattr(best, "author", "")
+        if known_author(author) and known_author(found) and known_author(author) != known_author(found):
+            return "未知", {}
+        return found or "未知", {
+            "crawlable_chapter": best.latest_chapter_title,
+            "crawlable_chapter_num": best.latest_chapter_num,
+            "crawlable_source": best.source_name, "url": best.latest_chapter_url,
+        }
 
-            cached = self.source_cache.get(name)
-            if cached and cached.get("catalog_url"):
-                try:
-                    meta, chaps = await self.catalog_extractor.discover_catalog(cached["catalog_url"])
-                    if chaps:
-                        last_chap = chaps[-1]
-                        author = meta.get("author", cached.get("author", "未知"))
-                        c_chap = last_chap[1]
-                        c_num = last_chap[3]
-                        c_url = last_chap[2]
-                        c_src = cached.get("source_name", "全网聚合")
-                        cat_url = cached["catalog_url"]
-                except Exception:
-                    pass
-
-            if not c_chap:
-                best, _ = await self.sources_manager.search_novel(name)
-                if best:
-                    author = best.author
-                    c_chap = best.latest_chapter_title
-                    c_num = best.latest_chapter_num
-                    c_url = best.latest_chapter_url
-                    c_src = best.source_name
-
-            # Wait for official probe
-            off_info = await off_task
-            if not c_chap and not off_info.get("official_chapter"):
-                return web.json_response({"status": "error", "message": "未找到该书的章节信息，请核对书名后重试。"}, status=422)
-            self.tracker.add_book(
-                book_name=name,
-                author=author,
-                latest_chapter=c_chap,
-                latest_chapter_num=c_num,
-                latest_chapter_url=c_url,
-                source_name=c_src,
-                official_chapter=off_info.get("official_chapter", ""),
-                official_chapter_num=off_info.get("official_num", 0.0),
-                official_source=off_info.get("official_source", ""),
-                official_url=off_info.get("official_url", ""),
-                official_time=off_info.get("official_time", ""),
-                crawlable_chapter=c_chap,
-                crawlable_chapter_num=c_num,
-                crawlable_source=c_src,
-                catalog_url=cat_url
+    async def _book_progress(self, name, author=""):
+        (found, progress), official = await asyncio.gather(
+            self._available_chapter(name, author), self.official_prober.probe(name))
+        if official.get("official_chapter") not in ("", None, "暂无官方数据"):
+            progress.update(
+                official_chapter=official["official_chapter"],
+                official_chapter_num=official.get("official_num", 0.0),
+                official_source=official.get("official_source", ""),
+                official_url=official.get("official_url", ""),
+                official_time=official.get("official_time", ""),
             )
+        return found, progress
+
+    async def handle_add_bookshelf(self, request: web.Request) -> web.Response:
+        name = self._book_name(await self._json_object(request))
+        author, progress = await self._book_progress(name)
+        if not progress.get("crawlable_chapter") and not progress.get("official_chapter"):
+            return web.json_response(
+                {"status": "error", "message": "未找到该书的章节信息，请核对书名后重试。"}, status=422)
+        self.tracker.add_book(
+            book_name=name, author=author, latest_chapter_url=progress.pop("url", ""), **progress)
         return web.json_response({"status": "success"})
 
     async def handle_remove_bookshelf(self, request: web.Request) -> web.Response:
-        data = await self._json_object(request)
-        name = self._book_name(data)
-        if name:
-            self.tracker.remove_book(name)
+        name = self._book_name(await self._json_object(request))
+        self.tracker.remove_book(name)
         return web.json_response({"status": "success"})
 
     async def handle_check_bookshelf(self, request: web.Request) -> web.Response:
         books = self.tracker.get_all()
-        for b in books:
-            name = b.get("book_name", "")
-            if not name:
+        updates, unavailable = 0, []
+        for book in books:
+            name = book["book_name"]
+            try:
+                _, progress = await self._book_progress(name, book.get("author"))
+            except Exception:
+                unavailable.append(name)
                 continue
-
-            off_task = asyncio.create_task(self.official_prober.probe(name))
-
-            c_chap = ""
-            c_num = 0.0
-            c_url = ""
-            c_src = "全网聚合"
-            cat_url = ""
-
-            # 1. Check SourceCache first
-            cached = self.source_cache.get(name)
-            if cached and cached.get("catalog_url"):
-                try:
-                    meta, chaps = await self.catalog_extractor.discover_catalog(cached["catalog_url"])
-                    if chaps:
-                        last_chap = chaps[-1]
-                        c_chap = last_chap[1]
-                        c_num = last_chap[3]
-                        c_url = last_chap[2]
-                        c_src = cached.get("source_name", "全网聚合")
-                        cat_url = cached["catalog_url"]
-                except Exception:
-                    pass
-
-            # 2. Fallback to SourceManager
-            if not c_chap:
-                best, _ = await self.sources_manager.search_novel(name)
-                if best:
-                    c_chap = best.latest_chapter_title
-                    c_num = best.latest_chapter_num
-                    c_url = best.latest_chapter_url
-                    c_src = best.source_name
-
-            off_info = await off_task
+            if not progress:
+                unavailable.append(name)
+                continue
+            url = progress.pop("url", "")
             is_new, old_title = self.tracker.check_and_update(
-                book_name=name,
-                new_chapter_title=c_chap,
-                new_chapter_num=c_num,
-                new_chapter_url=c_url,
-                source_name=c_src,
-                official_chapter=off_info.get("official_chapter", ""),
-                official_chapter_num=off_info.get("official_num", 0.0),
-                official_source=off_info.get("official_source", ""),
-                official_url=off_info.get("official_url", ""),
-                official_time=off_info.get("official_time", ""),
-                crawlable_chapter=c_chap,
-                crawlable_chapter_num=c_num,
-                crawlable_source=c_src,
-                catalog_url=cat_url
-            )
+                book_name=name, expected_follow_id=book.get("follow_id", ""),
+                new_chapter_url=url, **progress)
             if is_new:
-                self.notifier.notify_update(
-                    book_name=name,
-                    new_chapter=c_chap,
-                    old_chapter=old_title,
-                    chapter_url=c_url,
-                    source_name=c_src
-                )
-        return web.json_response({"status": "success"})
+                updates += 1
+                # Desktop and webhook notifiers perform blocking I/O.
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self.notifier.notify_update, name, progress["crawlable_chapter"],
+                    old_title, url, progress.get("crawlable_source"))
+        return web.json_response({"status": "success", "updates": updates, "unavailable": unavailable})
 
     async def handle_list_files(self, request: web.Request) -> web.Response:
         file_list = []
@@ -1079,6 +1039,9 @@ class WebApp:
     async def handle_extract_stream(self, request: web.Request) -> web.StreamResponse:
         data = await self._json_object(request)
         target = data.get("target", "")
+        author = data.get("author", "")
+        if not isinstance(author, str) or len(author) > 100:
+            raise web.HTTPBadRequest(text="作者应为不超过 100 字的文本。")
         formats = data.get("formats", ["epub", "txt"])
         start = data.get("start", 1)
         limit = data.get("limit")
@@ -1120,6 +1083,7 @@ class WebApp:
             extractor = UniversalNovelExtractor(output_dir=self.output_dir, concurrency=12)
             results = await extractor.extract(
                 input_target=target,
+                author=author.strip(),
                 formats=formats,
                 start_chapter=start,
                 limit_chapters=limit,
@@ -1129,7 +1093,7 @@ class WebApp:
             if not results:
                 await stream_print("\n❌ 提取失败：未生成有效文件，请核对书名或尝试目录页网址。")
             elif any("（未完整）" in os.path.basename(path) for path in results.values()):
-                await stream_print("\n⚠️ 部分完成：仍有暂缺章节，可再次提取重试。")
+                await stream_print("\n⚠️ 部分完成：请查看上方的中断或缺章提示。")
             else:
                 await stream_print("\n✅ 提取完成，文件已保存。")
             for fmt, path in results.items():
@@ -1258,8 +1222,16 @@ class WebApp:
 
         return web.Response(status=405, text="Method Not Allowed")
 
-    def start(self, auto_open: bool = True):
-        app = web.Application()
+    def create_app(self):
+        """Use the same routes and error handling for tests and the running server."""
+        @web.middleware
+        async def record_errors(request, handler):
+            try:
+                return await handler(request)
+            except (InvalidRecordFile, BookAuthorConflict) as error:
+                return web.json_response({"status": "error", "message": str(error)}, status=409)
+
+        app = web.Application(middlewares=[record_errors])
         app.router.add_get("/", self.handle_index)
         app.router.add_get("/api/bookshelf", self.handle_get_bookshelf)
         app.router.add_post("/api/bookshelf/add", self.handle_add_bookshelf)
@@ -1283,6 +1255,11 @@ class WebApp:
             app.router.add_route("OPTIONS", p, self.handle_webdav)
         app.router.add_get("/webdav", self.handle_webdav)
         app.router.add_get("/downloads/{filename}", self.handle_download_file)
+
+        return app
+
+    def start(self, auto_open: bool = True):
+        app = self.create_app()
 
         def listening(message):
             local_url = f"http://127.0.0.1:{self.port}"

@@ -1,7 +1,7 @@
 """
 Official origin novel progress prober.
 Probes official publishing platforms (Qidian, QQ, Zongheng, Jinjiang, etc.)
-to determine author original publishing status with 100% precision.
+to look for verifiable publishing progress.
 """
 
 import re
@@ -43,21 +43,13 @@ class OfficialProgressProber:
                         book_id = m.group(1)
                         break
 
-            if not book_id:
-                # Fallback first chapter link
-                for a in soup.find_all("a", href=True):
-                    m = re.search(r'/chapter/(\d+)/', a["href"])
-                    if m:
-                        book_id = m.group(1)
-                        break
-
             if book_id:
                 catalog_url = f"https://m.qidian.com/book/{book_id}/catalog/"
                 r_cat = await client.get(catalog_url)
                 if r_cat.status_code == 200:
                     soup_cat = BeautifulSoup(r_cat.text, "html.parser")
                     chapters = []
-                    for el in soup_cat.find_all(text=True):
+                    for el in soup_cat.find_all(string=True):
                         txt = el.strip()
                         if "第" in txt and "章" in txt and len(txt) <= 40:
                             chapters.append(txt)
@@ -86,8 +78,7 @@ class OfficialProgressProber:
         async with httpx.AsyncClient(
             headers=self.headers,
             timeout=self.timeout,
-            follow_redirects=True,
-            verify=False
+            follow_redirects=True
         ) as client:
             # 1. Primary: Qidian Direct Search & Catalog Probe
             res = await self.probe_qidian(client, clean_name)
@@ -103,6 +94,8 @@ class OfficialProgressProber:
                     soup = BeautifulSoup(resp.text, "html.parser")
                     for r in soup.select(".results .result"):
                         full_text = r.get_text(" ", strip=True)
+                        if clean_name not in full_text:
+                            continue
                         m = re.findall(
                             r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节][^\s,，。；\n\r<]{0,25})',
                             full_text
@@ -122,7 +115,7 @@ class OfficialProgressProber:
                 pass
 
         return {
-            "official_chapter": "暂无官方数据",
+            "official_chapter": "",
             "official_num": 0.0,
             "official_source": "官方首发站",
             "official_url": "",

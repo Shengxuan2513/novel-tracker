@@ -23,6 +23,7 @@ from core.notifier import Notifier
 from core.downloader import NovelDownloader
 from core.universal_engine import UniversalNovelExtractor
 from core.paths import downloads_dir
+from core.catalog_quality import known_author
 from core.service_process import find_pid_by_port, stop_service
 
 
@@ -150,8 +151,14 @@ async def cmd_check():
         print(f"🔎 正在检查: 《{name}》...")
         best, _ = await manager.search_novel(name)
         if best:
+            expected = known_author(b.get("author"))
+            found = known_author(best.author)
+            if expected and found and expected != found:
+                print("  ⚠️ 搜索结果作者与书架不符，已跳过。")
+                continue
             is_new, old_title = tracker.check_and_update(
                 book_name=name,
+                expected_follow_id=b.get("follow_id", ""),
                 new_chapter_title=best.latest_chapter_title,
                 new_chapter_num=best.latest_chapter_num,
                 new_chapter_url=best.latest_chapter_url,
@@ -193,12 +200,13 @@ async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: O
         raise SystemExit(2)
 
 
-async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str, concurrency: int):
+async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str, concurrency: int, author: str = ""):
     """Extract novel from arbitrary URL or book title into TXT/EPUB/JSON."""
     format_list = [f.strip().lower() for f in formats.split(",") if f.strip()]
     extractor = UniversalNovelExtractor(output_dir=output, concurrency=concurrency)
     results = await extractor.extract(
         input_target=target,
+        author=author,
         formats=format_list,
         start_chapter=start,
         limit_chapters=limit,
@@ -395,6 +403,7 @@ def main():
     # extract (Universal Extractor)
     p_extract = subparsers.add_parser("extract", help="通用小说提取器：输入任意小说 URL（详情/目录/单章）或书名，一键导出 TXT/EPUB/JSON")
     p_extract.add_argument("target", type=str, help="任意小说相关 URL（详情页/目录页/单章阅读页）或小说名称")
+    p_extract.add_argument("--author", default="", help="仅使用可核实该作者的目录，适用于同名作品")
     p_extract.add_argument("-f", "--format", type=str, default="txt,epub", help="导出格式，逗号分隔，如 txt,epub,json 或 all，默认 txt,epub")
     p_extract.add_argument("--start", type=positive_int, default=1, help="起始章节序号，默认 1")
     p_extract.add_argument("--limit", type=positive_int, default=None, help="最多提取章节数（可选）")
@@ -415,7 +424,7 @@ def main():
     p_audit.add_argument("-t", "--threshold", type=positive_int, default=350, help="章节字数过短下限阈值，默认 350")
 
     # relay (Browser Relay Server)
-    p_relay = subparsers.add_parser("relay", help="启动本地浏览器接力服务，配合油猴脚本一键同步任何受盾保护小说")
+    p_relay = subparsers.add_parser("relay", help="启动本地浏览器接力服务，接收浏览器中手动确认的章节正文")
     p_relay.add_argument("--port", type=port_number, default=8765, help="监听端口，默认 8765")
     p_relay.add_argument("-o", "--output", type=str, default=downloads_dir(), help="输出文件夹，默认固定数据目录下的 downloads")
 
@@ -458,7 +467,7 @@ def main():
         elif args.command == "download":
             asyncio.run(cmd_download(args.name, args.url, args.start, args.limit, args.output, args.concurrency))
         elif args.command == "extract":
-            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency))
+            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency, args.author))
         elif args.command in ("update-file", "update"):
             asyncio.run(cmd_update_file(args.file, args.source, args.concurrency))
         elif args.command in ("audit", "check-file"):

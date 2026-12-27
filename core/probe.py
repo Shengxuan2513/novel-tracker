@@ -24,7 +24,8 @@ class MasterProbe:
         self.timeout = timeout
         self.catalog = HeuristicCatalogExtractor(timeout=timeout)
         self.headers = self.catalog.headers
+        self.metadata = {}
 
     async def probe_catalog(self, catalog_url: str) -> List[ChapterMetadata]:
-        _, rows = await self.catalog.discover_catalog(catalog_url)
+        self.metadata, rows = await self.catalog.discover_catalog(catalog_url)
         return [ChapterMetadata(*row) for row in rows]
