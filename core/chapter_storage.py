@@ -5,13 +5,13 @@ import os
 import re
 import tempfile
 from datetime import datetime
-from core.parser import extract_chapter_number
+from core.parser import NUMBERED_CHAPTER_PATTERN, extract_chapter_number
 from core.text_quality import is_invalid_body, visible_length
 
 
 def chapter_identity(title):
     number = extract_chapter_number(title)[0]
-    tail = re.sub(r"^第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回节篇]", "", title.strip())
+    tail = re.sub(rf"^{NUMBERED_CHAPTER_PATTERN}", "", title.strip())
     tail = re.sub(r"^Chapter\s*\d+", "", tail, flags=re.I)
     return number, re.sub(r"[\W_]+", "", tail).casefold()
 

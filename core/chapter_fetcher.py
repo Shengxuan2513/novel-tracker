@@ -7,25 +7,40 @@ from bs4 import BeautifulSoup
 from core.exceptions import DataIncompleteError, NetworkProbeError
 from core.page_navigation import chapter_identity, merge_identity, next_link
 from core.heuristic_catalog import safe_decode_response
-from core.parser import extract_chapter_number
+from core.parser import (
+    CHAPTER_NUMBER_PATTERN, NUMBERED_CHAPTER_PATTERN, SPECIAL_CHAPTERS,
+    chinese_to_int, extract_chapter_number,
+)
 from core.pipeline import RegexCleaningPipeline
 from core.text_quality import compact_text, visible_length
 
 
+_HEADING = re.compile(rf"{NUMBERED_CHAPTER_PATTERN}|Chapter\s*\d+|^\d+(?:[.．、]|\s+)", re.I)
+_VOLUME = re.compile(rf"^第\s*({CHAPTER_NUMBER_PATTERN})\s*卷")
+_SPECIAL = (*SPECIAL_CHAPTERS, "尾声", "尾聲")
+
+
 def _identity(url):
     parsed = urllib.parse.urlsplit(url)
-    path = re.sub(r"[_-]\d+(?=\.[^/.]+$)", "", parsed.path)
+    # 123_2.html is typically a continuation of 123.html. Do not strip the
+    # chapter number itself from chapter-1.html and chapter-2.html.
+    path = re.sub(r"(?<=\d)[_-]\d+(?=\.[^/.]+$)", "", parsed.path)
     # Keep the book/chapter query parameters. Page numbers alone can change.
     query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
     return parsed.hostname, path, sorted((k, v) for k, v in query if k.lower() != "page")
 
 
-def _number(soup):
+def _volume(title):
+    match = _VOLUME.match(title)
+    return chinese_to_int(match[1]) if match else None
+
+
+def _page_order(soup):
     for node in soup.select("h1, h2") + soup.select("title"):
         title = node.get_text(" ", strip=True)
-        if re.search(r"第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回节篇]|Chapter\s+\d+", title, re.I):
-            return extract_chapter_number(title)[0]
-    return None
+        if _HEADING.search(title) or title.startswith(_SPECIAL):
+            return extract_chapter_number(title)[0], _volume(title)
+    return None, None
 
 
 def _overlap(previous, following):
@@ -62,6 +77,7 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
     """Never return the first page when a declared continuation could not be read."""
     book = dict(expected_book or {})
     expected_number = extract_chapter_number(title)[0]
+    volume = _volume(title)
     visited, bodies, parts = set(), set(), []
     current, referer = url, url
     previous = ""
@@ -85,9 +101,15 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
             continuation = next_link(soup, actual, "page")
         except NetworkProbeError as error:
             raise DataIncompleteError(title, actual, 0, str(error)) from error
-        number = _number(soup)
-        if number is not None and expected_number > 0 and number != expected_number:
+        number, page_volume = _page_order(soup)
+        # Zero is a real ordinal for a prologue. A "next page" button there
+        # may lead to chapter one, which the catalog will fetch separately.
+        if number is not None and number != expected_number:
             raise DataIncompleteError(title, actual, 0, "分页跳到了其他章节")
+        if page_volume is not None:
+            if volume is not None and page_volume != volume:
+                raise DataIncompleteError(title, actual, 0, "分页跳到了其他卷")
+            volume = page_volume
         # Without a chapter heading, only accept recognisable same-chapter URLs.
         if page and number is None and _identity(actual) != _identity(url):
             raise DataIncompleteError(title, actual, 0, "无法确认分页属于当前章节")
