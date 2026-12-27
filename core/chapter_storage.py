@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 from datetime import datetime
+from core.catalog_quality import unwrap_title
 from core.parser import NUMBERED_CHAPTER_PATTERN, extract_chapter_number
 from core.text_quality import is_invalid_body, visible_length
 
@@ -25,7 +26,7 @@ class ChapterStorage:
         os.makedirs(self.base_storage_dir, exist_ok=True)
 
     def _get_book_key(self, book_name, author=""):
-        clean = book_name.strip().replace("《", "").replace("》", "")
+        clean = unwrap_title(book_name)
         author = author.strip() if author and author != "未知" else ""
         identity = clean + ("|" + author if author else "")
         digest = hashlib.md5(identity.encode("utf-8")).hexdigest()[:8]
@@ -77,7 +78,13 @@ class ChapterStorage:
         try:
             with open(path, encoding="utf-8") as file:
                 data = json.load(file)
-                return data if isinstance(data, dict) else None
+                if not isinstance(data, dict):
+                    return None
+                # Older cache rows have no book name. Preserve compatible
+                # paths, but never fall back to a flattened nested title.
+                if "book_name" in data and data["book_name"] != unwrap_title(book_name):
+                    return None
+                return data
         except (FileNotFoundError, ValueError):
             return None
 
@@ -85,7 +92,8 @@ class ChapterStorage:
                      complete=True, author=""):
         directory = self.get_chapters_dir(book_name, author)
         path = os.path.join(directory, f"{index:05d}.json")
-        payload = {"index": index, "title": title.strip(), "content": content,
+        payload = {"book_name": unwrap_title(book_name),
+                   "index": index, "title": title.strip(), "content": content,
                    "url": url.strip(), "source_domain": source_domain.strip(),
                    "complete": complete, "author": author, "char_count": visible_length(content),
                    "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
