@@ -2,7 +2,7 @@
 import re
 import unicodedata
 
-from core.catalog_quality import identity, known_author
+from core.catalog_quality import BOOK_IN_TITLE, identity, known_author, unwrap_title
 from core.parser import SPECIAL_CHAPTERS
 
 
@@ -12,16 +12,16 @@ class AmbiguousBook(ValueError):
 
 def mentions_book(name, headline, snippet=""):
     """Allow common search suffixes, never count a sequel as the requested book."""
-    name = unicodedata.normalize("NFKC", name).strip().strip("《》").strip()
+    name = unwrap_title(unicodedata.normalize("NFKC", name))
     if not name:
         return False
     headline = unicodedata.normalize("NFKC", headline)
     snippet = unicodedata.normalize("NFKC", snippet)
-    quoted = re.findall(r"《([^》]+)》", headline + " " + snippet)
+    quoted = BOOK_IN_TITLE.findall(headline + " " + snippet)
     if any(identity(title) != identity(name) for title in quoted):
         # A snippet mentioning several books cannot reliably assign chapter numbers.
         return False
-    if re.search(r"《[^》]+》", headline):
+    if BOOK_IN_TITLE.search(headline):
         return True
     # Headlines like "雨声最新章节" are common. A boundary is still required
     # on both sides of a bare title ("听雨声", "雨声续传" are other works).

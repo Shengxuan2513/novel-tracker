@@ -168,8 +168,9 @@ class NovelDownloader:
         if failures == len(results):
             print("❌ 未取得有效正文，已有文件未修改。")
             return None
-        quality = assess_catalog([(row.index, row.title, row.url, row.chapter_num)
-                                  for row in chapters_to_download])
+        quality = assess_catalog(
+            [(row.index, row.title, row.url, row.chapter_num) for row in chapters_to_download],
+            require_start=start_chapter == 1 and limit_chapters is None)
         partial = failures or not quality.continuous
         if partial:
             output_file_path = os.path.splitext(output_file_path)[0] + "（未完整）.txt"

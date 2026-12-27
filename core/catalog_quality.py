@@ -10,11 +10,19 @@ Catalog = List[Tuple[int, str, str, float]]
 _SPECIAL = set(SPECIAL_CHAPTERS.values())
 
 
+BOOK_IN_TITLE = re.compile(r"《((?:[^《》]|《[^《》]*》)+)》")
+
+
+def unwrap_title(name: str) -> str:
+    """Remove a single outer title wrapper, keeping punctuation inside the name."""
+    name = name.strip()
+    wrapped = BOOK_IN_TITLE.fullmatch(name)
+    return wrapped[1].strip() if wrapped else name
+
+
 def identity(text: str) -> str:
     """Allow typographical differences, never accept a substring as a title."""
-    value = unicodedata.normalize("NFKC", text or "").strip()
-    if value.startswith("《") and value.endswith("》"):
-        value = value[1:-1]
+    value = unwrap_title(unicodedata.normalize("NFKC", text or ""))
     return re.sub(r"\s+", "", value).casefold()
 
 
@@ -45,11 +53,12 @@ class CatalogQuality:
         return self.numbered / total if total else 0.0
 
 
-def assess_catalog(rows: Catalog) -> CatalogQuality:
-    """Measure internal gaps without allocating ranges for arbitrary chapter numbers."""
+def assess_catalog(rows: Catalog, *, require_start=True) -> CatalogQuality:
+    """Count gaps arithmetically. Explicit ranges may start after chapter one."""
     numbers = [int(n) for _, _, _, n in rows if n > 0 and n not in _SPECIAL]
     unique = set(numbers)
-    missing = max(unique) - min(unique) + 1 - len(unique) if unique else 0
+    first = 1 if require_start else min(unique, default=1)
+    missing = max(unique) - first + 1 - len(unique) if unique else 0
     return CatalogQuality(len(unique), missing, len(numbers) - len(unique))
 
 

@@ -5,9 +5,10 @@ from urllib.parse import urldefrag, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
+from core.catalog_quality import BOOK_IN_TITLE, unwrap_title
 from core.exceptions import NetworkProbeError
 from core.page_navigation import (
-    BOOK_IN_TITLE, chapter_label, check_origin, control_label, merge_identity, navigation_url, next_link,
+    chapter_label, check_origin, control_label, merge_identity, navigation_url, next_link,
 )
 from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
 
@@ -95,9 +96,7 @@ class HeuristicCatalogExtractor:
             title = re.sub(r'^\s*\d+(?:\.\d+)?[万千]?字\s+', '', meta["title"]).strip()
             title = re.sub(r"[_\s-]*[（(]?(?:第\s*\d+\s*页|\d+\s*/\s*\d+)[）)]?$", "", title)
             title = re.sub(r'(?:最新章节|全文阅读|TXT下载|在线阅读|无弹窗|章节列表|章节目录|目录)$', '', title)
-            title = title.rstrip(" _-")
-            wrapped = BOOK_IN_TITLE.fullmatch(title)
-            meta["title"] = wrapped[1] if wrapped else title
+            meta["title"] = unwrap_title(title.rstrip(" _-"))
 
         if any(k in meta["author"] for k in ("实时更新", "网友提供", "同步", "免费", "章节")):
             meta["author"] = "未知"

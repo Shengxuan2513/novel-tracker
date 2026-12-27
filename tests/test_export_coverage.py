@@ -139,7 +139,9 @@ def test_shifted_catalog_rejected_before_replacing_any_format(engine, tmp_path):
     paths = extract(engine, [1, 2, 3], ["all"])
     before = {Path(path): Path(path).read_bytes() for path in paths.values()}
     with pytest.raises(ValueError, match="原顺序"):
-        extract(engine, [2, 3, 4], ["all"])
+        extract(engine, [2, 1, 3], ["all"])
+    shifted = extract(engine, [2, 3, 4], ["all"])
+    assert all("未完整" in path for path in shifted.values())
     assert all(path.read_bytes() == data for path, data in before.items())
     assert not list(tmp_path.glob("*.bak"))
     assert engine.source_cache.get("山雨")["last_chapter_title"] == "第3章"
@@ -161,7 +163,7 @@ def test_legacy_downloader_checks_real_chapter_coverage(tmp_path, engine):
     downloader.probe.metadata = META.copy()
     downloader.probe.probe_catalog = AsyncMock(return_value=[
         ChapterMetadata(i, f"第{n}章", f"https://books.test/{n}", n)
-        for i, n in enumerate((2, 3), 1)
+        for i, n in enumerate((2, 1), 1)
     ])
 
     async def fetch(client, name, row, semaphore, **kwargs):

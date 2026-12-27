@@ -4,12 +4,11 @@ import re
 from typing import Optional
 from urllib.parse import urldefrag, urljoin, urlsplit
 
-from core.catalog_quality import identity, known_author
+from core.catalog_quality import BOOK_IN_TITLE, identity, known_author
 from core.exceptions import BookIdentityConflict, NetworkProbeError
 from core.parser import CHAPTER_NUMBER_PATTERN
 
 
-BOOK_IN_TITLE = re.compile(r"《((?:[^《》]|《[^《》]*》)+)》")
 _CHAPTER = re.compile(
     rf"第\s*{CHAPTER_NUMBER_PATTERN}\s*[章节節回集卷篇]"
     r"|Chapter\s*\d+|^\d+(?:[.、]|\s+)"

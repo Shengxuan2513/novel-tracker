@@ -232,3 +232,52 @@ def test_rejects_shortened_catalog_before_sampling_and_explains_rejections(engin
     assert "短于历史目录" in messages
     assert "书名或作者不符" in messages
     assert "目录网址无效" in messages
+
+
+def test_latest_chapters_only_lose_to_a_shorter_complete_index(engine):
+    candidates = {
+        "new": (META.copy(), catalog(*range(101, 107))),
+        "full": (META.copy(), catalog(*range(1, 6))),
+    }
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=list(candidates))
+    engine.catalog_extractor.discover_catalog = AsyncMock(side_effect=candidates.get)
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    assert asyncio.run(engine.select_catalog("山道", "甲", AsyncMock()))[2] == "full"
+
+
+def test_missing_start_is_partial_but_explicit_range_is_not(engine):
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(side_effect=lambda *a, **kw: (
+        META.copy(), catalog(101, 102, 103)))
+    paths = asyncio.run(engine.extract(URL, formats=["json"]))
+    assert "未完整" in paths["json"]
+    assert "100 个缺号" in json.loads(Path(paths["json"]).read_text(encoding="utf8"))["stop_reason"]
+    assert not engine.source_cache.get("山道")
+    ranged = asyncio.run(engine.extract(URL, formats=["json"], start_chapter=2, limit_chapters=1))
+    assert "未完整" not in ranged["json"]
+    assert "章节范围2-2" in ranged["json"]
+
+
+def test_conflicting_sample_cannot_be_outvoted_by_two_valid_ones(engine):
+    async def conflict(_, url, *args, **kwargs):
+        from core.exceptions import BookIdentityConflict, DataIncompleteError
+        if url.endswith("/4"):
+            raise DataIncompleteError("第4章", url, 0, "作者冲突") from BookIdentityConflict("作者冲突")
+        return BODY + url
+
+    with patch("core.universal_engine.fetch_complete_chapter", new=conflict):
+        assert not asyncio.run(engine.probe_catalog_usability("山道", URL, catalog(*range(1, 7)), "甲"))
+
+
+def test_source_cache_keeps_distinct_titles_inside_brackets(engine):
+    from sources.matching import mentions_book
+
+    marked = "重读《春秋》"
+    plain = "重读春秋"
+    engine.source_cache.set("《重读《春秋》》", URL, 3, author="甲")
+    assert engine.source_cache.get(marked)["catalog_url"] == URL
+    assert engine.source_cache.get(plain) is None
+    assert mentions_book(marked, "《重读《春秋》》最新章节")
+    assert not mentions_book(plain, "《重读《春秋》》最新章节")
+    assert not mentions_book("春秋", "《重读《春秋》》最新章节")
+    assert not mentions_book(marked, "《重读《春秋》》和《其他》")

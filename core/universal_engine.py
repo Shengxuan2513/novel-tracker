@@ -36,7 +36,7 @@ from pathlib import Path
 from core.paths import downloads_dir
 from core.export_guard import check_existing_exports, missing_format_warning
 from core.content_fingerprint import ContentFingerprintValidator
-from core.exceptions import DataIncompleteError
+from core.exceptions import BookIdentityConflict, DataIncompleteError
 from core.catalog_quality import assess_catalog, catalog_rank, known_author, matches_book
 from core.text_quality import is_invalid_body, visible_length
 
@@ -104,10 +104,15 @@ class UniversalNovelExtractor:
                             expected_book={"title": novel_name, "author": author})
                     if not is_invalid_body(body) and visible_length(body) >= self.pipeline.min_char_length:
                         return re.sub(r"\s+", "", body)
+                except DataIncompleteError as error:
+                    if isinstance(error.__cause__, BookIdentityConflict):
+                        return error
                 except Exception:
                     return None
 
             samples = await asyncio.gather(*(sample(i) for i in positions))
+        if any(isinstance(body, DataIncompleteError) for body in samples):
+            return False
         valid = {body for body in samples if body}
         return len(valid) >= min(2, len(positions))
 
@@ -460,7 +465,7 @@ class UniversalNovelExtractor:
                 except DataIncompleteError:
                     if not is_invalid_body(body):
                         chapters_data[position] = (idx, title, "【暂缺】")
-            quality = assess_catalog(target_chaps)
+            quality = assess_catalog(target_chaps, require_start=start_chapter == 1 and limit_chapters is None)
             if not quality.continuous:
                 book_meta["stop_reason"] = f"目录有 {quality.missing} 个缺号，{quality.repeated} 个重复章号"
 

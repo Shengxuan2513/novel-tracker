@@ -9,7 +9,7 @@ import urllib.parse
 from typing import Dict, Optional
 import httpx
 from bs4 import BeautifulSoup
-from core.catalog_quality import identity, known_author
+from core.catalog_quality import identity, known_author, unwrap_title
 from core.page_navigation import chapter_identity
 from core.parser import extract_chapter_number
 from sources.matching import mentions_book, snippet_author
@@ -78,7 +78,7 @@ class OfficialProgressProber:
         Probe official publishing progress for a book.
         Returns dict with official_chapter, official_num, official_source, official_url, official_time.
         """
-        clean_name = book_name.strip().replace("《", "").replace("》", "")
+        clean_name = unwrap_title(book_name)
         expected = known_author(author)
 
         async with httpx.AsyncClient(

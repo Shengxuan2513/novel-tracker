@@ -4,7 +4,7 @@ import warnings
 from datetime import datetime
 from typing import Dict, Optional
 
-from core.catalog_quality import known_author
+from core.catalog_quality import known_author, unwrap_title
 from core.json_store import JsonRecordStore
 from core.paths import data_dir
 from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
@@ -12,7 +12,7 @@ from core.safe_publish import ConcurrentBookChange
 
 
 def _key(book_name: str) -> str:
-    return book_name.replace("《", "").replace("》", "").strip()
+    return unwrap_title(book_name)
 
 
 class SourceCache(JsonRecordStore):
