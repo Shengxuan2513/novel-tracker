@@ -102,6 +102,23 @@ class TestRelay(AioHTTPTestCase):
             await self.post(entry(text=text), 422)
         self.assertFalse(self.path.exists())
 
+    async def test_numbered_lists_round_trip_without_creating_chapters(self):
+        body = entry()["text"] + "\n1、许愿。\n2、还愿。\n第二章里，他说起这段往事。"
+        await self.post(entry(text=body))
+        self.assertTrue((await self.post(entry(text=body)))["duplicate"])
+        await self.post(entry(2))
+        _, chapters = parse_document(self.path.read_text(encoding="utf8"))
+        self.assertEqual([c.number for c in chapters], [1, 2])
+        self.assertIn("1、许愿。", chapters[0].body)
+        self.assertIn("2、还愿。", chapters[0].body)
+
+    async def test_ambiguous_numeric_import_cannot_disappear_after_merge(self):
+        await self.post(entry(text=entry()["text"] + "\n1、许愿。\n2、还愿。"))
+        before = self.path.read_bytes()
+        await self.post(entry(2, chapter_title="2、其他章节"), 422)
+        await self.post(entry(2, text=entry(2)["text"] + "\n3、其他章节\n" + BODY), 422)
+        self.assertEqual(self.path.read_bytes(), before)
+
     async def test_legacy_html_is_processed_locally(self):
         payload = {"book_title": "夜雨", "chapter_title": "第1章", "html": f"<article><p>{BODY}</p></article>",
                    "url": "https://books.test/book?private=query"}

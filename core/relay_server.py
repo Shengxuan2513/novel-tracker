@@ -53,7 +53,13 @@ def _metadata(payload):
 
 def _chapter(heading, body):
     if HEADING.search(body):
-        raise RelayError(422, "正文中还有章节标题，请只提交一章正文。")
+        # Apply the same list-versus-chapter rules as a later file import.
+        try:
+            _, parsed = parse_document(f"{heading}\n\n{body}")
+        except ValueError as error:
+            raise RelayError(422, "无法确认正文只含一章，请核对章节标题。") from error
+        if len(parsed) != 1:
+            raise RelayError(422, "正文中还有章节标题，请只提交一章正文。")
     number, _ = chapter_identity(heading)
     return Chapter(int(number), heading, body)
 
@@ -160,8 +166,17 @@ class RelayServer:
 
         chapters.append(incoming)
         chapters.sort(key=lambda item: item.number)
+        rendered = render_document(header, chapters)
+        # A newly inserted numeric heading can be ambiguous next to an old
+        # checklist. Never report success for a chapter that would disappear.
+        try:
+            _, parsed = parse_document(rendered)
+        except ValueError as error:
+            raise RelayError(422, "合并后的章目无法识别，原文件未修改。") from error
+        if [c.title for c in parsed] != [c.title for c in chapters]:
+            raise RelayError(422, "章节标题与正文清单混淆，请采用「第几章」格式，原文件未修改。")
         with publish_outputs([path], expected=expected) as staged:
-            Path(staged[str(path)]).write_text(render_document(header, chapters), encoding="utf-8")
+            Path(staged[str(path)]).write_text(rendered, encoding="utf-8")
         return path, False, len(chapters)
 
     async def handle_relay(self, request: web.Request) -> web.Response:
