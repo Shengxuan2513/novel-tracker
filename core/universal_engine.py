@@ -241,6 +241,45 @@ class UniversalNovelExtractor:
                     await c.aclose()
             return (chap_index, chap_title, f"【本章《{chap_title}》抓取异常或分页不完整，暂缺】")
 
+    async def _load_cached_chapters(self, name, author, chapters, validator):
+        """Overlap small disk reads and always compare fingerprints in catalog order."""
+        def read_group(group):
+            hits = []
+            for index, title, url, number in group:
+                row = self.storage.get_chapter(name, index, author)
+                if self.storage.reusable(row, url, title, self.pipeline.min_char_length, number):
+                    hits.append((index, title, url, row["content"]))
+            return hits
+
+        loop = asyncio.get_running_loop()
+        cached = {}
+        # Bound pending reads even for very large catalogs. A cancelled batch
+        # cannot mutate the validator or publish results from a worker thread.
+        for start in range(0, len(chapters), 32):
+            batch = chapters[start:start + 32]
+            groups = await asyncio.gather(*(
+                loop.run_in_executor(None, read_group, batch[i:i + 8])
+                for i in range(0, len(batch), 8)
+            ))
+            for group in groups:
+                for index, title, url, content in group:
+                    try:
+                        validator.validate_and_record(title, content, url)
+                    except DataIncompleteError:
+                        continue
+                    cached[index] = (index, title, content)
+        return cached
+
+    @staticmethod
+    async def _failed_chapters(chapters):
+        failed = []
+        for i, (idx, title, content) in enumerate(chapters):
+            if i and i % 32 == 0:
+                await asyncio.sleep(0)
+            if is_invalid_body(content):
+                failed.append((i, idx, title))
+        return failed
+
     async def audit_and_heal_chapters(
         self,
         novel_name: str,
@@ -257,11 +296,7 @@ class UniversalNovelExtractor:
         if not chapters_data:
             return [], 1.0
 
-        failed_items = []
-        for i, (idx, title, content) in enumerate(chapters_data):
-            if is_invalid_body(content):
-                failed_items.append((i, idx, title))
-
+        failed_items = await self._failed_chapters(chapters_data)
         defect_rate = len(failed_items) / len(chapters_data)
         if not failed_items:
             return chapters_data, 0.0
@@ -284,7 +319,7 @@ class UniversalNovelExtractor:
 
             await run_chapter_workers(failed_items, self.concurrency, heal_one)
 
-        remaining_failed = sum(1 for _, _, content in chapters_data if is_invalid_body(content))
+        remaining_failed = sum(is_invalid_body(chapters_data[i][2]) for i, _, _ in failed_items)
         final_defect_rate = remaining_failed / len(chapters_data)
         if log_callback:
             recovered = len(failed_items) - remaining_failed
@@ -403,16 +438,8 @@ class UniversalNovelExtractor:
             if refresh_chapters:
                 await _log("正在重新获取所选正文，跳过已有章节缓存。")
             elif known_author(book_author):
-                for position, (index, title, url, number) in enumerate(target_chaps):
-                    if position % 32 == 0:
-                        await asyncio.sleep(0)
-                    row = self.storage.get_chapter(novel_name_for_tasks, index, book_author)
-                    if self.storage.reusable(row, url, title, self.pipeline.min_char_length, number):
-                        try:
-                            validator.validate_and_record(title, row["content"], url)
-                        except DataIncompleteError:
-                            continue
-                        cached[index] = (index, title, row["content"])
+                cached = await self._load_cached_chapters(
+                    novel_name_for_tasks, book_author, target_chaps, validator)
             needed_chaps = [c for c in target_chaps if c[0] not in cached]
 
             if cached:
@@ -490,7 +517,7 @@ class UniversalNovelExtractor:
         if start_chapter > 1 or limit_chapters is not None:
             last_index = max(row[0] for row in chapters_data)
             suffix += f"（章节范围{start_chapter}-{last_index}）"
-        failed = [row for row in chapters_data if is_invalid_body(row[2])]
+        failed = await self._failed_chapters(chapters_data)
         partial = bool(failed or book_meta.get("stop_reason"))
         if partial:
             suffix += "（未完整）"

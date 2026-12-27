@@ -1,6 +1,7 @@
 """Offline regressions for catalog selection, publication and range caching."""
 import asyncio
 import json
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -297,6 +298,50 @@ def test_refresh_only_replaces_verified_chapters_in_the_requested_range(engine):
         assert engine.storage.get_chapter("山道", 2, "甲")["content"] == BODY + "新版"
         asyncio.run(engine.extract(URL, **args))
         fetch.assert_awaited_once()
+
+
+def test_slow_cache_read_allows_cancellation_before_download(engine):
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(*range(1, 100))))
+    release = threading.Event()
+    reads = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        main_thread = threading.get_ident()
+
+        def read(name, index, author):
+            reads.append((index, threading.get_ident()))
+            if index == 1:
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=3)
+            return None
+
+        engine.storage.get_chapter = read
+        task = asyncio.create_task(engine.extract(URL))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            assert all(thread_id != main_thread for _, thread_id in reads)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+    assert 1 <= len(reads) <= 32
+    engine.fetch_single_chapter.assert_not_called()
+
+
+def test_parallel_cache_reads_still_deduplicate_in_catalog_order(engine):
+    from core.content_fingerprint import ContentFingerprintValidator
+
+    chapters = catalog(*range(1, 41))
+    for index in (1, 9, 17, 33):
+        engine.storage.save_chapter("山道", index, f"第{index}章", BODY, author="甲")
+    hits = asyncio.run(engine._load_cached_chapters("山道", "甲", chapters, ContentFingerprintValidator()))
+    assert list(hits) == [1, 9]
 
 
 def test_failed_refresh_keeps_last_saved_copy(engine):
