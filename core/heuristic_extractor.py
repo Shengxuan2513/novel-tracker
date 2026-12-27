@@ -4,9 +4,13 @@ Extracts main novel chapter text from heterogeneous HTML pages without hardcoded
 Uses trafilatura as primary engine with DOM text-density fallback.
 """
 
+import re
 from typing import Optional
 from bs4 import BeautifulSoup
 import trafilatura
+
+
+_ESCAPED_AMP = re.compile(r"&(?:amp|#0*38|#x0*26);", re.I)
 
 
 class HeuristicExtractor:
@@ -22,16 +26,24 @@ class HeuristicExtractor:
 
         # Engine 1: Trafilatura (State of the art web text extraction)
         try:
+            # Its TXT serializer unescapes the already parsed text again.
+            # For escaped ampersands, read the structured output instead so
+            # prose like "&amp;lt;" in the HTML stays the literal text "&lt;".
+            structured = bool(_ESCAPED_AMP.search(html_content))
             extracted_text = trafilatura.extract(
-                html_content,
+                # The underlying HTML parser recognizes the lowercase alias.
+                html_content.replace("&AMP;", "&amp;") if structured else html_content,
                 url=url,
                 include_comments=False,
                 include_tables=False,
                 include_images=False,
                 include_links=False,
-                output_format='txt',
+                output_format="xml" if structured else "txt",
                 favor_recall=True
             )
+            if structured and extracted_text:
+                main = BeautifulSoup(extracted_text, "xml").find("main")
+                extracted_text = main.get_text("\n", strip=True) if main else ""
             if extracted_text and len(extracted_text.strip()) > 200:
                 return extracted_text.strip()
         except Exception:
