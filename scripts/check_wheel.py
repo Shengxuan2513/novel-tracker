@@ -1,6 +1,7 @@
 """Check that both the web UI and the source rules ship in the wheel."""
 from pathlib import Path
 import sys
+from tarfile import open as open_tar
 from zipfile import ZipFile
 
 
@@ -23,6 +24,20 @@ def check_wheel(directory):
             }:
                 raise ValueError(f"Unexpected local data: {name}")
     print(f"Verified {len(assets)} assets in {wheels[0].name}")
+    for source in Path(directory).glob("novel_tracker-*.tar.gz"):
+        with open_tar(source) as archive:
+            members = {name.partition("/")[2] for name in archive.getnames()}
+            required = {f"scripts/{name}.py" for name in (
+                "book_health_auditor", "gap_filler", "incremental_updater", "check_wheel"
+            )}
+            missing = required - members
+            if missing:
+                raise ValueError(f"Missing source archive tools: {sorted(missing)}")
+            if any(name.startswith(("downloads/", "storage/")) or Path(name).name in {
+                "watchlist.json", "source_cache.json", "config.json"
+            } for name in members):
+                raise ValueError(f"Unexpected local data in {source.name}")
+        print(f"Verified source archive tools in {source.name}")
 
 
 if __name__ == "__main__":
