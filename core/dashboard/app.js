@@ -60,6 +60,7 @@ function renderPage() {
         if (link.hash === '#' + current) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
     }
+    if (current === 'extract') refreshJobs();
     if (current === 'files') loadFiles();
     if (current === 'bookshelf') loadBookshelf();
     if (current === 'legado') loadMobile();
@@ -68,7 +69,68 @@ function renderPage() {
 const log = byId('log-box');
 const start = byId('btn-start-extract');
 const statusBadge = byId('job-status');
-byId('clear-log').onclick = () => { log.textContent = ''; };
+const states = {queued: '排队中', running: '提取中', cancelling: '正在取消', cancelled: '已取消',
+    completed: '已完成', failed: '失败', partial: '部分完成'};
+const active = state => ['queued', 'running', 'cancelling'].includes(state);
+let refreshTimer, selectedJob = '', revision = 0;
+
+async function refreshJobs() {
+    const initial = ++revision;
+    clearTimeout(refreshTimer);
+    try {
+        const {jobs} = await request('/api/jobs');
+        if (initial !== revision) return;
+        byId('job-controls').hidden = jobs.length === 0;
+        if (!jobs.length) {
+            selectedJob = '';
+            statusBadge.textContent = '待开始';
+            log.textContent = '开始提取后，可在这里查看进度和异常章节。';
+            return;
+        }
+        if (!jobs.some(job => job.id === selectedJob)) selectedJob = jobs[0].id;
+        const job = await request('/api/jobs/' + selectedJob);
+        if (initial !== revision) return;
+        const list = byId('job-list');
+        const index = jobs.map(item => item.id + item.state).join(',');
+        if (list.dataset.index !== index) {
+            list.replaceChildren(...jobs.map(item => new Option(
+                item.created.slice(11) + ' · ' + states[item.state] + ' · ' + item.target, item.id)));
+            list.dataset.index = index;
+        }
+        list.value = selectedJob;
+        byId('cancel-job').hidden = !active(job.state);
+        byId('retry-job').hidden = active(job.state);
+        statusBadge.textContent = states[job.state];
+        const content = job.messages.join('\n') || states[job.state];
+        if (log.textContent !== content) {
+            const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+            log.textContent = content;
+            if (follow) log.scrollTop = log.scrollHeight;
+        }
+        if (jobs.some(item => active(item.state))) refreshTimer = setTimeout(refreshJobs, 1200);
+    } catch (error) {
+        if (initial !== revision) return;
+        statusBadge.textContent = '连接中断';
+        log.textContent = error.message + '。恢复服务后，请刷新任务。';
+    }
+}
+
+byId('job-list').onchange = event => {
+    selectedJob = event.target.value;
+    refreshJobs();
+};
+byId('reload-jobs').onclick = () => refreshJobs();
+byId('cancel-job').onclick = event => {
+    if (!confirm('取消所选提取任务？已保存的章节缓存会保留。')) return;
+    run(event.currentTarget, async () => {
+        await request('/api/jobs/' + selectedJob + '/cancel', {});
+        await refreshJobs();
+    });
+};
+byId('retry-job').onclick = event => run(event.currentTarget, async () => {
+    selectedJob = (await request('/api/jobs/' + selectedJob + '/retry', {})).id;
+    await refreshJobs();
+});
 
 byId('extract-form').onsubmit = event => {
     event.preventDefault();
@@ -82,33 +144,8 @@ byId('extract-form').onsubmit = event => {
         limit: byId('extract-limit').valueAsNumber || null
     };
     run(start, async () => {
-        log.textContent = '';
-        statusBadge.textContent = '提取中';
-        try {
-            const response = await fetch('/api/extract', {
-                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(task)
-            });
-            if (!response.ok) throw new Error(await response.text());
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let tail = '';
-            while (true) {
-                const {done, value} = await reader.read();
-                const text = decoder.decode(value, {stream: !done});
-                tail = (tail + text).slice(-8192);
-                log.append(document.createTextNode(text));
-                log.scrollTop = log.scrollHeight;
-                if (done) break;
-            }
-            if (tail.includes('❌ 提取失败')) statusBadge.textContent = '失败';
-            else if (tail.includes('⚠️ 部分完成')) statusBadge.textContent = '部分完成';
-            else if (tail.includes('✅ 提取完成，文件已保存')) statusBadge.textContent = '已完成';
-            else statusBadge.textContent = '连接已中断';
-            if (location.hash === '#files') loadFiles();
-        } catch (error) {
-            log.append(document.createTextNode('\n' + error.message));
-            statusBadge.textContent = '请求失败';
-        }
+        selectedJob = (await request('/api/jobs', task)).id;
+        await refreshJobs();
     });
 };
 

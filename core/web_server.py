@@ -5,7 +5,6 @@ bookshelf management, real-time progress monitoring, and EPUB/TXT downloads.
 """
 
 import asyncio
-import json
 import os
 from pathlib import Path
 import urllib.parse
@@ -15,6 +14,7 @@ from aiohttp import web
 
 from core.tracker import BookAuthorConflict, NovelTracker
 from core.json_store import InvalidRecordFile
+from core.extraction_jobs import ExtractionQueue, result_status
 from core.parser import SPECIAL_CHAPTERS
 from core.catalog_quality import known_author, matches_book
 from core.library_files import iter_library_files, is_library_file
@@ -42,6 +42,9 @@ class WebApp:
         self.official_prober = OfficialProgressProber()
         self.notifier = Notifier()
         os.makedirs(self.output_dir, exist_ok=True)
+        self.queue = ExtractionQueue(
+            lambda: UniversalNovelExtractor(output_dir=self.output_dir, concurrency=12), self.output_dir)
+
 
     async def handle_index(self, request: web.Request) -> web.Response:
         return web.FileResponse(_DASHBOARD / "index.html", headers={"Cache-Control": "no-cache"})
@@ -235,7 +238,7 @@ class WebApp:
             raise web.HTTPBadRequest(text="请输入有效书名（最多 200 个字符）。")
         return value.strip()
 
-    async def handle_extract_stream(self, request: web.Request) -> web.StreamResponse:
+    async def _extract_arguments(self, request):
         data = await self._json_object(request)
         target = data.get("target", "")
         author = data.get("author", "")
@@ -250,9 +253,45 @@ class WebApp:
             raise web.HTTPBadRequest(text="请至少选择一种有效导出格式。")
         if type(start) is not int or start < 1 or (limit is not None and (type(limit) is not int or limit < 1)):
             raise web.HTTPBadRequest(text="起始章节和章节数量必须是正整数。")
-        target = target.strip()
-        formats = list(dict.fromkeys(formats))
+        return {
+            "input_target": target.strip(), "author": author.strip(),
+            "formats": sorted(set(formats)), "start_chapter": start,
+            "limit_chapters": limit, "custom_output_dir": self.output_dir,
+        }
 
+    def _job(self, request):
+        job = self.queue.jobs.get(request.match_info["id"])
+        if job is None:
+            raise web.HTTPNotFound(text="任务记录已过期或服务已重启。")
+        return job
+
+    async def handle_jobs(self, request):
+        return web.json_response(
+            {"jobs": [job.snapshot() for job in reversed(list(self.queue.jobs.values()))]},
+            headers={"Cache-Control": "no-store"})
+
+    async def handle_job(self, request):
+        return web.json_response(self._job(request).snapshot(True), headers={"Cache-Control": "no-store"})
+
+    async def handle_submit(self, request):
+        if "id" in request.match_info:
+            arguments = self._job(request).arguments
+        else:
+            arguments = await self._extract_arguments(request)
+        try:
+            job = self.queue.submit(arguments)
+        except RuntimeError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=429)
+        return web.json_response(job.snapshot(), status=202)
+
+    async def handle_cancel(self, request):
+        job = self._job(request)
+        await self.queue.cancel(job)
+        return web.json_response(job.snapshot())
+
+    async def handle_extract_stream(self, request: web.Request) -> web.StreamResponse:
+        arguments = await self._extract_arguments(request)
+        formats = arguments["formats"]
         resp = web.StreamResponse(
             status=200,
             headers={
@@ -277,18 +316,11 @@ class WebApp:
 
         try:
             extractor = UniversalNovelExtractor(output_dir=self.output_dir, concurrency=12)
-            results = await extractor.extract(
-                input_target=target,
-                author=author.strip(),
-                formats=formats,
-                start_chapter=start,
-                limit_chapters=limit,
-                custom_output_dir=self.output_dir,
-                log_callback=stream_print
-            )
-            if not results:
+            results = await extractor.extract(**arguments, log_callback=stream_print)
+            status = result_status(results)
+            if status == "failed":
                 await stream_print("\n❌ 提取失败：未生成有效文件，请核对书名或尝试目录页网址。")
-            elif any("（未完整）" in os.path.basename(path) for path in results.values()):
+            elif status == "partial":
                 await stream_print("\n⚠️ 部分完成：请查看上方的中断或缺章提示。")
             else:
                 await stream_print("\n✅ 提取完成，文件已保存。")
@@ -444,6 +476,16 @@ class WebApp:
         app.router.add_get("/api/download/{filename}", self.handle_download_file)
         app.router.add_get("/api/download/version/{version}/{filename}", self.handle_download_file)
         app.router.add_post("/api/extract", self.handle_extract_stream)
+        app.router.add_get("/api/jobs", self.handle_jobs)
+        app.router.add_post("/api/jobs", self.handle_submit)
+        app.router.add_get("/api/jobs/{id}", self.handle_job)
+        app.router.add_post("/api/jobs/{id}/cancel", self.handle_cancel)
+        app.router.add_post("/api/jobs/{id}/retry", self.handle_submit)
+
+        async def shutdown(_):
+            await self.queue.close()
+
+        app.on_shutdown.append(shutdown)
 
         # Legado (阅读 3.0) Integration Endpoints (OPDS + WebDAV)
         app.router.add_get("/opds", self.handle_opds)

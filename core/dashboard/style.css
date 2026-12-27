@@ -93,6 +93,8 @@ small { margin-left: 6px }
 .muted { font-size: 14px }
 .badge { font: 600 12px/1.7 system-ui; border-radius: 6px; padding: 3px 8px; color: var(--accent); background: var(--tint) }
 .warning { color: var(--warning) }
+#job-controls { margin: 12px 0 }
+#job-controls + .muted { margin-top: 10px }
 #log-box {
   margin-top: 15px; background: #122529; color: #d5e9e4; border-radius: 10px; padding: 18px;
   min-height: 180px; max-height: 45vh; white-space: pre-wrap; overflow-wrap: anywhere;
