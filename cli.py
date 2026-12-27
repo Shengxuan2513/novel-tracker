@@ -271,7 +271,7 @@ async def cmd_audit(file_path: str, fix: bool, source: Optional[str], threshold:
                 print(f"  - [{d['type']}] 第 {d['chapter_num']} 章 ({d['title']}): {d['reason']}")
             print(f"\n💡 提示：运行 `python cli.py audit \"{file_path}\" --fix` 即可一键自动修复！")
         else:
-            print("✅ 全书 100% 完整，无任何断章、残缺或污染！")
+            print("✅ 已识别的章节未发现断号或明显正文异常。")
 
 
 async def cmd_monitor(interval_minutes: int, auto_update=False, library_dir=None):
@@ -401,7 +401,7 @@ def port_number(value):
     return number
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="全网小说最新章节聚合、监控与通用提取系统",
         formatter_class=argparse.RawTextHelpFormatter
@@ -489,7 +489,7 @@ def main():
         command.add_argument("--library-dir", metavar="DIR",
                              help="配合 --auto-update 选择已有专用书库，默认使用 downloads")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command in ("check", "monitor") and args.library_dir is not None:
         if not args.auto_update:
             parser.error("--library-dir 需要同时指定 --auto-update")

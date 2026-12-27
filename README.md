@@ -21,7 +21,7 @@
 
 ## 快速开始
 
-需要安装 Python 和 Git。安装配置声明 Python 3.8 及以上；本次修复在 Windows / Python 3.14 上验证，其他版本尚未逐一复测。
+需要安装 Python 和 Git。安装配置声明 Python 3.8 及以上；本次已在 Windows 上使用 Python 3.8、3.10、3.12 和 3.14 运行离线回归。
 
 ### Windows（PowerShell）
 
@@ -93,6 +93,8 @@ python cli.py audit "downloads/《书名》.epub" --fix
 - TXT 和 EPUB 先生成并校验，再替换目标文件，旧版本保留为同路径的 `.bak`。重复导出内容未变化时保留原文件和上一次有差异的备份。写入异常会尝试回退旧文件。
 - 范围提取使用含章节范围的独立文件名；含暂缺章节的提取结果带「未完整」，避免覆盖已有完整版本。
 - 无法确认身份或完整性的旧缓存会重新抓取。旧缓存目录不会被清空。
+
+兼容脚本 `scripts/book_health_auditor.py` 和 `scripts/incremental_updater.py` 使用相同的检查与写入保护。`scripts/gap_filler.py` 必须显式提供文件路径，等同于 `audit --fix --threshold 300`。
 
 同名 TXT 和 EPUB 的书名、作者或章节发生冲突时，续更会停止。请先备份并核对差异，将需要保留的其他版本移到单独的目录。只导出一种格式不会同步改写其他格式。日常维护建议同时导出 TXT 和 EPUB。
 

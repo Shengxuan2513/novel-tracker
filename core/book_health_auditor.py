@@ -4,15 +4,19 @@ import httpx
 from core._update_checks import (
     UpdateValidator, output_paths, read_for_update, serial_catalog, validate_sequence, within_export_range,
 )
-from core.catalog_quality import known_author
+from core.catalog_quality import identity, known_author
+from core.chapter_workers import run_chapter_workers
 from core.book_document import Chapter, read_book, parse_document, defective
 from core.safe_publish import capture_states
 from core.incremental_updater import IncrementalNovelUpdater, save_book
 
 
 class NovelHealthAuditor:
-    def __init__(self, min_char_threshold=350):
+    def __init__(self, min_char_threshold=350, concurrency=3):
+        if type(concurrency) is not int or concurrency < 1:
+            raise ValueError("并发数必须是正整数。")
         self.min_char_threshold = min_char_threshold
+        self.concurrency = concurrency
 
     def _defects(self, chapters):
         validate_sequence(chapter.number for chapter in chapters)
@@ -35,15 +39,17 @@ class NovelHealthAuditor:
         _, chapters = parse_document(text)
         return self._defects(chapters), title, author, text
 
-    async def repair_file(self, file_path, source_url=None):
+    async def repair_file(self, file_path, source_url=None, *, expected_title=None):
         expected = capture_states(output_paths(file_path))
         title, author, header, chapters = read_for_update(file_path)
+        if expected_title and identity(expected_title) != identity(title):
+            raise ValueError("指定书名与本地文件不符，原文件未修改。")
         defects = self._defects(chapters)
         if not defects:
             print("✅ 未发现质量缺陷，原文件未修改。")
             return {"repaired": 0, "remaining": 0}
         local = {chapter.number: chapter for chapter in chapters}
-        updater = IncrementalNovelUpdater()
+        updater = IncrementalNovelUpdater(concurrency=self.concurrency)
         updater.universal_engine.pipeline.min_char_length = self.min_char_threshold
         selected_url, catalog = await updater._catalog(title, source_url, author)
         targets = serial_catalog(catalog, local, require_anchor=bool(
@@ -54,11 +60,12 @@ class NovelHealthAuditor:
         semaphore = asyncio.Semaphore(updater.concurrency)
         async with httpx.AsyncClient(timeout=updater.timeout, follow_redirects=True,
                                     headers=updater.universal_engine.headers) as client:
-            for defect in defects:
+            async def repair(defect):
+                nonlocal repaired
                 number = defect["chapter_num"]
                 if number not in targets:
                     print(f"⚠️ 当前书源未收录第 {number} 章，保留原内容。")
-                    continue
+                    return
                 index, chapter_title, url = targets[number]
                 _, _, body = await updater.universal_engine.fetch_single_chapter(
                     title, index, chapter_title, url, semaphore, persist=False, client=client,
@@ -69,6 +76,8 @@ class NovelHealthAuditor:
                     repaired += 1
                 else:
                     print(f"⚠️ 第 {number} 章未取得完整且匹配的正文，保留原内容。")
+
+            await run_chapter_workers(defects, self.concurrency, repair)
         remaining = len(defects)
         if repaired:
             merged = [local[number] for number in sorted(local)]
