@@ -5,7 +5,7 @@ Follows '下一章' / '下一页' links sequentially when starting from a single
 
 import re
 from typing import List, Tuple, Dict, Optional
-from urllib.parse import urljoin
+from urllib.parse import urldefrag, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
@@ -13,6 +13,9 @@ from core.heuristic_extractor import HeuristicExtractor
 from core.pipeline import RegexCleaningPipeline
 from core.heuristic_catalog import safe_decode_response
 from core.chapter_fetcher import fetch_complete_chapter
+from core.exceptions import DataIncompleteError, NetworkProbeError
+from core.page_navigation import chapter_label, check_origin, next_link
+from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
 
 
 class ChainedChapterCrawler:
@@ -41,15 +44,7 @@ class ChainedChapterCrawler:
         return None
 
     def find_next_chapter_url(self, soup: BeautifulSoup, current_url: str) -> Optional[str]:
-        """Finds '下一章' or '下一页' link in reading page."""
-        for a in soup.find_all("a", href=True):
-            text = a.get_text(strip=True)
-            if any(k in text for k in ("下一章", "下 一 章")):
-                href = a["href"]
-                if not href.startswith("javascript") and not href.startswith("#"):
-                    target = urljoin(current_url, href)
-                    return target
-        return None
+        return next_link(soup, current_url, "chapter")
 
     async def crawl_chain(
         self,
@@ -67,9 +62,10 @@ class ChainedChapterCrawler:
         """
         chapters: List[Tuple[int, str, str]] = []
         meta = {"title": "未知小说", "author": "未知"}
-        current_url = start_chapter_url
+        current_url = urldefrag(start_chapter_url)[0]
         seen_urls = set()
         idx = 1
+        previous_number = None
         safety_limit = max_chapters is None
         max_chapters = max_chapters if max_chapters is not None else 2000
 
@@ -86,7 +82,9 @@ class ChainedChapterCrawler:
                     else:
                         resp = await client.get(current_url)
                         resp.raise_for_status()
-                        actual = str(resp.url)
+                        actual = urldefrag(str(resp.url))[0]
+                        if idx > 1:
+                            check_origin(current_url, actual)
                         if actual != current_url and actual in seen_urls:
                             meta["stop_reason"] = "下一章重定向循环"
                             break
@@ -99,13 +97,6 @@ class ChainedChapterCrawler:
 
                     soup = BeautifulSoup(html, "html.parser")
 
-                    # Extract book title if not present
-                    if meta["title"] == "未知小说" and soup.title:
-                        t = soup.title.get_text(strip=True)
-                        m = re.search(r'《(.*?)》', t)
-                        if m:
-                            meta["title"] = m.group(1)
-
                     # Extract chapter title
                     h1 = soup.find("h1")
                     if h1:
@@ -115,9 +106,21 @@ class ChainedChapterCrawler:
                     else:
                         chapter_title = f"第 {idx} 章"
 
+                    if h1 or soup.title:
+                        number = extract_chapter_number(chapter_title)[0]
+                        if number not in SPECIAL_CHAPTERS.values():
+                            if previous_number is not None and number != previous_number + 1:
+                                raise NetworkProbeError(f"章节号从 {previous_number:g} 跳到 {number:g}，请核对目录。")
+                            previous_number = number
+                        elif not chapter_label(chapter_title) and sum(
+                            chapter_label(a.get_text(strip=True)) for a in soup.find_all("a", href=True)
+                        ) >= 2:
+                            raise NetworkProbeError("下一章链接返回了目录页。")
+
                     clean_content, soup, final_url = await fetch_complete_chapter(
                         client, current_url, chapter_title, self.extractor,
-                        min_chars=self.pipeline.min_char_length, html_preset=html, return_page=True)
+                        min_chars=self.pipeline.min_char_length, html_preset=html,
+                        return_page=True, expected_book=meta)
                     self.pipeline.validator.validate_and_record(chapter_title, clean_content, current_url)
                     if idx >= start_chapter:
                         chapters.append((idx, chapter_title, clean_content))
@@ -127,12 +130,18 @@ class ChainedChapterCrawler:
                     if progress_callback:
                         progress_callback(idx, chapter_title)
 
+                    if not safety_limit and len(chapters) >= max_chapters:
+                        break
                     # Find next chapter
                     next_url = self.find_next_chapter_url(soup, final_url)
                     if not next_url:
                         break
                     current_url = next_url
                     idx += 1
+                except (NetworkProbeError, DataIncompleteError) as error:
+                    reason = error.reason if isinstance(error, DataIncompleteError) else str(error)
+                    meta["stop_reason"] = reason or f"第 {idx} 章正文不完整"
+                    break
                 except Exception as error:
                     meta["stop_reason"] = f"读取第 {idx} 个章节时中断（{type(error).__name__}）"
                     break

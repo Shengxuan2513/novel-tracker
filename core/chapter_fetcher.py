@@ -4,7 +4,8 @@ import urllib.parse
 
 from bs4 import BeautifulSoup
 
-from core.exceptions import DataIncompleteError
+from core.exceptions import DataIncompleteError, NetworkProbeError
+from core.page_navigation import chapter_identity, merge_identity, next_link
 from core.heuristic_catalog import safe_decode_response
 from core.parser import extract_chapter_number
 from core.pipeline import RegexCleaningPipeline
@@ -57,8 +58,9 @@ def _overlap(previous, following):
 
 
 async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, max_pages=9,
-                                 html_preset=None, return_page=False):
+                                 html_preset=None, return_page=False, expected_book=None):
     """Never return the first page when a declared continuation could not be read."""
+    book = dict(expected_book or {})
     expected_number = extract_chapter_number(title)[0]
     visited, bodies, parts = set(), set(), []
     current, referer = url, url
@@ -78,6 +80,11 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
         if page and urllib.parse.urlsplit(actual).hostname != urllib.parse.urlsplit(url).hostname:
             raise DataIncompleteError(title, actual, 0, "分页重定向到了其他站点")
         soup = BeautifulSoup(html, "html.parser")
+        try:
+            merge_identity(book, chapter_identity(soup))
+            continuation = next_link(soup, actual, "page")
+        except NetworkProbeError as error:
+            raise DataIncompleteError(title, actual, 0, str(error)) from error
         number = _number(soup)
         if number is not None and expected_number > 0 and number != expected_number:
             raise DataIncompleteError(title, actual, 0, "分页跳到了其他章节")
@@ -97,17 +104,16 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
             raise DataIncompleteError(title, actual, visible_length(clean), "分页未提供新正文")
         parts.append("    " + text[overlap:].lstrip())
         previous = text
-        next_link = next((anchor for anchor in soup.find_all("a", href=True)
-                          if re.fullmatch(r"(?:下一页|下页)\s*[>»›→]*", anchor.get_text(strip=True))), None)
-        if next_link is None:
+        if continuation is None:
             break
-        referer, current = actual, urllib.parse.urljoin(actual, next_link["href"])
-        if urllib.parse.urlsplit(current).hostname != urllib.parse.urlsplit(url).hostname:
-            raise DataIncompleteError(title, current, 0, "分页链接指向其他站点")
+        referer, current = actual, continuation
     else:
         raise DataIncompleteError(title, current, 0, "达到分页上限，正文尚未完整")
     combined = "\n\n".join(parts)
     length = visible_length(combined)
     if length < min_chars:
         raise DataIncompleteError(title, url, length, "完整正文字数不足")
+    if expected_book is not None:
+        # A failed page must not rename the already accepted chapter chain.
+        expected_book.update(book)
     return (combined, soup, actual) if return_page else combined

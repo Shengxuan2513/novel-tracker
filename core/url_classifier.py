@@ -11,6 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from core.heuristic_catalog import safe_decode_response
+from core.page_navigation import chapter_label, chapter_navigation
 
 
 class InputType(enum.Enum):
@@ -71,17 +72,14 @@ class URLClassifier:
         soup = BeautifulSoup(html, "html.parser")
         labels = [a.get_text(strip=True) for a in soup.find_all("a", href=True)]
         info = {"url": url, "html": html, "page_title": soup.title.get_text(strip=True) if soup.title else ""}
-        chapter_count = sum(bool(re.search(
-            r"第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回集篇]|Chapter\s*\d+", label, re.I
-        )) for label in labels)
-        # A numeric path or a "next page" link alone does not identify a chapter.
-        chapter_nav = any(re.search(r"[上下]\s*一\s*章", label) for label in labels)
+        chapter_count = sum(chapter_label(label) for label in labels)
+        chapter_nav = any(chapter_navigation(label) for label in labels)
         body = soup.select_one("#content, #chaptercontent, .read-content, #txtContent, .chapter-box, article")
         if chapter_nav and (body or chapter_count < 3):
             return InputType.CHAPTER_PAGE, info
         if any(btn in label for label in labels for btn in ("章节目录", "查看目录", "全部章节", "开始阅读", "免费试读", "加入书架")):
             return InputType.BOOK_DETAIL_PAGE, info
-        if chapter_count >= 2 or (chapter_count and not body):
+        if chapter_count >= 2 or (chapter_count and (not body or len(body.get_text(strip=True)) < 80)):
             info["chapter_count"] = chapter_count
             return InputType.CATALOG_PAGE, info
         if body or chapter_nav or re.search(r"/\d+(?:_\d+)?\.html$", urlparse(url).path):
