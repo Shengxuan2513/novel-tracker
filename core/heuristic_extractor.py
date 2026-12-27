@@ -13,6 +13,37 @@ import trafilatura
 _ESCAPED_AMP = re.compile(r"&(?:amp|#0*38|#x0*26);", re.I)
 
 
+# Recall-oriented extraction can include a long sidebar, especially when the
+# story ends with just one sentence. Remove explicit page furniture before
+# either reader ranks blocks by length. Match structural labels, never prose.
+_PERIPHERAL = (
+    "aside, nav, footer, .sidebar, #sidebar, .advertisement, .ad, .comment, .comments, "
+    ".recommend, #recommend, .recommendations, .related-books, #related-books"
+)
+_STORY = "article, #content, #chaptercontent, .chapter-content"
+
+
+def _without_sidebars(html):
+    soup = BeautifulSoup(html, "html.parser")
+    sidebars = soup.select(_PERIPHERAL)
+    # Some sites use a list as the wrapper for the entire chapter.
+    # Only discard a book/chapter list separate from an identifiable story.
+    lists = soup.select(".book-list, .chapter-list")
+    if lists:
+        stories = soup.select(_STORY)
+        if len(stories) == 1:
+            story = stories[0]
+            for node in lists:
+                if node is not story and node not in story.parents and story not in node.parents:
+                    sidebars.append(node)
+    if not sidebars:
+        return html
+    for node in sidebars:
+        if node.parent is not None:
+            node.decompose()
+    return str(soup)
+
+
 class HeuristicExtractor:
     def __init__(self):
         pass
@@ -23,6 +54,12 @@ class HeuristicExtractor:
         """
         if not html_content or not html_content.strip():
             return ""
+
+        try:
+            html_content = _without_sidebars(html_content)
+        except Exception:
+            # The other parser may still be able to read malformed markup.
+            pass
 
         # Engine 1: Trafilatura (State of the art web text extraction)
         try:
@@ -86,6 +123,17 @@ class HeuristicExtractor:
             if candidate_blocks:
                 candidate_blocks.sort(key=lambda x: x[0], reverse=True)
                 return candidate_blocks[0][1]
+
+            # Short continuation pages must keep even a one-character ending.
+            # Ignore the document title and navigation outside the story.
+            bodies = soup.select(_STORY)
+            if len(bodies) == 1:
+                body = bodies[0]
+                for br in body.find_all("br"):
+                    br.replace_with("\n")
+                for paragraph in body.find_all("p"):
+                    paragraph.insert_after("\n")
+                return body.get_text().strip()
 
             # Last resort: all p tags on page
             all_p = [p.get_text(strip=True) for p in soup.find_all("p") if len(p.get_text(strip=True)) > 10]
