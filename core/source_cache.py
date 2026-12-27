@@ -7,6 +7,7 @@ from typing import Dict, Optional
 from core.catalog_quality import known_author
 from core.json_store import JsonRecordStore
 from core.paths import data_dir
+from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
 from core.safe_publish import ConcurrentBookChange
 
 
@@ -24,6 +25,7 @@ class SourceCache(JsonRecordStore):
         for item in records.values():
             if (not isinstance(item.get("author", ""), str)
                     or not isinstance(item.get("catalog_url", ""), str)
+                    or not isinstance(item.get("last_chapter_title", ""), str)
                     or not isinstance(item.get("total_chapters", 0), int)):
                 raise ValueError("书源缓存字段无效")
 
@@ -54,8 +56,15 @@ class SourceCache(JsonRecordStore):
             current_author = known_author(previous.get("author"))
             if current_author and current_author != known_author(author):
                 return previous
-            if previous.get("status") == "healthy" and previous.get("total_chapters", 0) > total_chapters:
-                return previous
+            if previous.get("status") == "healthy":
+                old_count = previous.get("total_chapters", 0)
+                old_last = extract_chapter_number(previous.get("last_chapter_title", ""))[0]
+                new_last = extract_chapter_number(last_chapter_title)[0]
+                if old_count > total_chapters or (
+                    old_count == total_chapters and 0 < new_last < old_last
+                    and old_last not in SPECIAL_CHAPTERS.values()
+                ):
+                    return previous
             entry = {
                 "book_name": name,
                 "catalog_url": catalog_url.strip(),

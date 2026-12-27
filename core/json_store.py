@@ -1,5 +1,6 @@
 """Atomic, optimistic mutations for the shared JSON record files."""
 import json
+import math
 import os
 import threading
 import time
@@ -17,6 +18,13 @@ T = TypeVar("T")
 
 class InvalidRecordFile(ValueError):
     """The file needs manual recovery and must not be replaced."""
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON 不能包含非有限数")
+    return number
 
 
 def _unique_keys(pairs):
@@ -87,7 +95,10 @@ class JsonRecordStore:
             # away if the current file was truncated.
             if not raw and not Path(str(self._path) + ".bak").exists():
                 return {}
-            records = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_keys)
+            records = json.loads(
+                raw.decode("utf-8-sig"), object_pairs_hook=_unique_keys,
+                parse_constant=_finite_float, parse_float=_finite_float,
+            )
             self._validate(records)
             return records
         except (ValueError, OverflowError, RecursionError) as error:

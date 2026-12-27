@@ -244,3 +244,42 @@ def test_unreadable_optional_cache_is_a_miss(tmp_path):
         assert cache.get("甲") is None
         cache.set("甲", "https://novel.test/A", 1)
     assert path.is_dir()
+
+
+def test_special_titles_do_not_block_real_updates(tmp_path):
+    tracker = NovelTracker(tmp_path / "watchlist.json")
+    tracker.add_book("雨声", latest_chapter="第10章", latest_chapter_num=10)
+    assert tracker.check_and_update("雨声", "终章", 999998) == (False, "第10章")
+    assert tracker.check_and_update("雨声", "第11章", 11) == (True, "第10章")
+
+
+def test_old_special_chapter_and_fabricated_official_progress_can_recover(tmp_path):
+    path = tmp_path / "watchlist.json"
+    path.write_text(json.dumps({"雨声": {
+        "book_name": "雨声", "last_known_chapter": "终章", "last_known_chapter_num": 999998,
+        "official_source": "官方首发站", "official_url": "", "official_time": "正版连载中",
+        "official_chapter": "终章", "official_chapter_num": 999998
+    }}), encoding="utf-8")
+    raw = path.read_bytes()
+    tracker = NovelTracker(path)
+    assert tracker.get_book("雨声")["official_chapter"] == ""
+    assert path.read_bytes() == raw
+    tracker.check_and_update("雨声", "第12章", 12, official_chapter="第15章", official_chapter_num=15)
+    assert tracker.get_book("雨声")["gap_chapters"] == 3
+
+
+@pytest.mark.parametrize("number", ["NaN", "1e999"])
+def test_invalid_cache_number_does_not_break_publication(tmp_path, number):
+    path = tmp_path / "cache.json"
+    raw = ('{"a":{"success_rate":' + number + '}}').encode()
+    path.write_bytes(raw)
+    with pytest.warns(RuntimeWarning, match="cache.json"):
+        SourceCache(path).set("甲", "https://novel.test/a", 12, "第12章")
+    assert path.read_bytes() == raw
+
+
+def test_late_cache_of_same_size_cannot_reduce_latest_chapter(tmp_path):
+    cache = SourceCache(tmp_path / "cache.json")
+    latest = cache.set("雨声", "https://novel.test/a", 20, "第25章")
+    cache.set("雨声", "https://novel.test/b", 20, "第20章")
+    assert cache.get("雨声") == latest

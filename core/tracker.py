@@ -8,6 +8,7 @@ from uuid import uuid4
 from core.catalog_quality import known_author
 from core.json_store import JsonRecordStore
 from core.paths import data_dir
+from core.parser import SPECIAL_CHAPTERS
 
 
 class BookAuthorConflict(ValueError):
@@ -37,11 +38,26 @@ def _new_book(name: str, now: str) -> dict:
     }
 
 
+def _number(title, number):
+    # Parser sentinels order unnumbered extras. They are not progress counters.
+    if number and any(value == number and word in title for word, value in SPECIAL_CHAPTERS.items()):
+        return 0.0
+    return number
+
+
+def _gap(book):
+    official = book.get("official_chapter_num", 0.0)
+    available = book.get("crawlable_chapter_num", book.get("last_known_chapter_num", 0.0))
+    return max(0, int(official - available)) if available > 0 else 0
+
+
 def _merge_progress(
     book, now, *, title, number, url, source, catalog_url, official_chapter,
     official_chapter_num, official_source, official_url, official_time,
 ) -> Tuple[bool, str]:
     """Apply each progress stream independently, ignoring stale probe results."""
+    number = _number(title, number)
+    official_chapter_num = _number(official_chapter, official_chapter_num)
     old_title = book.get("last_known_chapter", "")
     old_num = book.get("last_known_chapter_num", 0.0)
     advanced = bool(title and number > old_num)
@@ -79,9 +95,7 @@ def _merge_progress(
         if official_time:
             book["official_time"] = official_time
 
-    official = book.get("official_chapter_num", 0.0)
-    available = book.get("crawlable_chapter_num", book.get("last_known_chapter_num", 0.0))
-    book["gap_chapters"] = max(0, int(official - available)) if available > 0 else 0
+    book["gap_chapters"] = _gap(book)
     return advanced and old_num > 0, old_title
 
 
@@ -95,10 +109,32 @@ class NovelTracker(JsonRecordStore):
         for name, item in records.items():
             if item.get("book_name") != name or not isinstance(item.get("author", ""), str):
                 raise ValueError("书名或作者字段无效")
+            for field in ("last_known_chapter", "crawlable_chapter", "official_chapter"):
+                if not isinstance(item.get(field, ""), str):
+                    raise ValueError("章节标题无效")
             for field in ("last_known_chapter_num", "crawlable_chapter_num", "official_chapter_num"):
                 number = item.get(field, 0)
                 if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
                     raise ValueError(f"章节号字段 {field} 无效")
+
+    def _read(self):
+        books = super()._read()
+        # Older versions copied the crawlable chapter into the official fields
+        # when the official probe was missing. Do not treat this as evidence.
+        for book in books.values():
+            legacy_copy = (
+                "follow_id" not in book and book.get("official_source") == "官方首发站"
+                and book.get("official_time") == "正版连载中" and not book.get("official_url")
+                and book.get("official_chapter") == book.get("last_known_chapter")
+            )
+            if legacy_copy or book.get("official_chapter") == "暂无官方数据":
+                book.update(official_chapter="", official_chapter_num=0.0, official_source="",
+                            official_time="", official_url="")
+            for key in ("last_known_chapter", "crawlable_chapter", "official_chapter"):
+                if key + "_num" in book:
+                    book[key + "_num"] = _number(book.get(key, ""), book[key + "_num"])
+            book["gap_chapters"] = _gap(book)
+        return books
 
     def get_all(self) -> List[dict]:
         """Return all tracked novels as a list."""
