@@ -32,11 +32,11 @@ def _verify_exports(path, name, expected, local):
     for candidate in map(Path, output_paths(path)):
         if candidate.exists():
             try:
-                title, author, _, original = export_metadata(candidate)
+                title, author, count, original = export_metadata(candidate)
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 raise ValueError(f"无法核实 {candidate.name} 的导出格式，请使用手动续更。") from error
             if (not matches_book({"title": title, "author": author}, name, expected)
-                    or original != headings):
+                    or count != len(headings) or original != headings):
                 raise ValueError(f"无法核实 {candidate.name} 的书名、作者或原有章目。")
 
 
@@ -102,7 +102,7 @@ class AutoUpdates:
                 raise ValueError("关注记录已更改，已取消续更。")
 
         print(f"  自动续更 {path.name}（写入 TXT 和 EPUB，旧版本保留 .bak）")
-        updater = IncrementalNovelUpdater()
+        updater = IncrementalNovelUpdater(output_dir=str(self.directory))
         progress = {}
 
         async def catalog(title, author, local):

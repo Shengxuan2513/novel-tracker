@@ -3,6 +3,7 @@ import math
 import os
 import re
 import zipfile
+from itertools import chain
 from pathlib import Path
 
 from core.book_document import HEADING, parse_document, read_book, render_document
@@ -11,13 +12,33 @@ from core.chapter_storage import chapter_identity
 from core.content_fingerprint import ContentFingerprintValidator
 from core.exceptions import DataIncompleteError
 from core.parser import SPECIAL_CHAPTERS
-from core.text_quality import compact_text, is_invalid_body
+from core.text_quality import compact_text, is_failure_record, is_invalid_body
 
 
 # Bound the number of individual gap records that an accidental large chapter
 # number can generate. The length of a contiguous book is unrestricted.
 _MAX_GAPS = 10_000
-_STATUS = re.compile(r"^【(?:正文导出版|未完整，含暂缺章节)】共 *\d+ *章 *$", re.M)
+_STATUS = re.compile(r"^【(?:正文导出版|未完整，含暂缺章节)】共 *(\d+) *章 *$", re.M)
+
+
+# A non-numbered section would otherwise be folded into a previous chapter
+# or the TXT preface, and could disappear when that chapter is repaired.
+EXTRA_HEADING = re.compile(
+    r"^(?:第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[集卷]|"
+    r"(?:" + "|".join((*SPECIAL_CHAPTERS, "尾声", "序言", "附录")) +
+    r")(?:$|[\s：:（(·•・—…\-【「一二三四五六七八九十\d]))"
+)
+
+
+def _check_sections(header, chapters, epub_count=0):
+    status = _STATUS.search(header)
+    span = chapters[-1].number - chapters[0].number + 1
+    if (status and int(status[1]) > span) or (epub_count and epub_count != len(chapters)):
+        raise ValueError("原书章数与可识别章目不一致，可能含未编号章节，原文件未修改。")
+    for block in chain((header,), (chapter.body for chapter in chapters)):
+        for line in block.splitlines():
+            if EXTRA_HEADING.match(line.strip()):
+                raise ValueError("书中含未编号的序章、番外或分卷，无法完整保留章目，原文件未修改。")
 
 
 def validate_sequence(numbers):
@@ -58,21 +79,25 @@ def _require_text_epub(path):
     # discard its artwork, footnotes or other resources, even if the text agrees.
     media = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif", ".mp3", ".mp4")
     markup = re.compile(rb"<(?:img|image|audio|video|svg|aside)\b|epub:type=[\"'](?:footnote|endnote|noteref)", re.I)
+    count = 0
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
             name = item.filename.lower()
+            if re.fullmatch(r"oebps/chapter_[0-9]+\.xhtml", name):
+                count += 1
             if name.endswith(media) or (name.endswith((".html", ".xhtml")) and markup.search(archive.read(item))):
                 raise ValueError("EPUB 含插图、脚注或媒体，纯文本重建会丢失内容。请先移开原版，原文件未修改。")
+    return count
 
 
 def read_for_update(file_path):
     """Prefer the TXT preface and formatting only after verifying both editions."""
     txt, epub = output_paths(file_path)
     from_txt = str(file_path).lower().endswith(".txt")
-    if Path(epub).exists():
-        _require_text_epub(epub)
+    epub_count = _require_text_epub(epub) if Path(epub).exists() else 0
     title, author, text = read_book(file_path)
     header, chapters = parse_document(text)
+    _check_sections(header, chapters, 0 if from_txt else epub_count)
     if not from_txt and header:
         raise ValueError("EPUB 包含未分章的前言，请先保留原版并转换为 TXT，原文件未修改。")
     validate_sequence(c.number for c in chapters)
@@ -80,6 +105,7 @@ def read_for_update(file_path):
     if Path(other).exists():
         other_title, other_author, other_text = read_book(other)
         other_header, other_chapters = parse_document(other_text)
+        _check_sections(other_header, other_chapters, epub_count if from_txt else 0)
         if ((from_txt and other_header) or identity(title) != identity(other_title)
                 or len({known_author(author), known_author(other_author)} - {""}) > 1
                 or not _same_chapters(chapters, other_chapters)):
@@ -140,10 +166,10 @@ class UpdateValidator(ContentFingerprintValidator):
             except DataIncompleteError:
                 # Never invalidate the whole book or choose an existing text
                 # for replacement just because a legacy copy has defects.
-                if is_invalid_body(chapter.body):
+                if is_failure_record(chapter.body):
                     continue
                 original = compact_text(chapter.body)
-                if len(original) >= threshold:
+                if len(original) >= threshold and not is_invalid_body(chapter.body):
                     repeated.append(number)
                 elif number in targets:
                     self._originals[targets[number][1]] = original
@@ -181,6 +207,7 @@ def render_update(header, chapters, title, author, source_url, complete):
     result = render_document(header, chapters)
     # Catch extra chapter-like lines or unrecognised titles before publishing.
     _, read_back = parse_document(result)
+    _check_sections(header, chapters)
     if not _same_chapters(chapters, read_back):
         raise ValueError("合并后的章节无法原样读取，原文件未修改。")
     return result

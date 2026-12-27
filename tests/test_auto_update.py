@@ -321,3 +321,61 @@ def test_manual_edition_or_unverified_sibling_is_preserved(case, edition):
     assert originals == {p: p.read_bytes() for p in (case.txt, case.epub) if p.exists()}
     case.discover.assert_not_awaited()
     case.notify.assert_not_called()
+
+
+def test_damaged_export_count_does_not_disappear_in_automatic_refresh(case):
+    write_book(case.txt)
+    text = case.txt.read_text(encoding="utf-8")
+    case.txt.write_text(text.replace("共 1 章", "共 3 章"), encoding="utf-8")
+    before = case.txt.read_bytes()
+    assert check() == 2
+    assert case.txt.read_bytes() == before
+    case.discover.assert_not_awaited()
+    case.fetch.assert_not_awaited()
+
+
+def test_legacy_underreported_count_can_be_refreshed(case):
+    TxtFormatter.export(str(case.txt), META, [(1, "第1章", BODY), (2, "第2章", "二。" + BODY)])
+    text = case.txt.read_text(encoding="utf-8")
+    case.txt.write_text(text.replace("共 2 章", "共 1 章"), encoding="utf-8")
+    case.discover.return_value = (META, [row(1), row(2), row(3)])
+    case.fetch.return_value = (3, "第3章", "三。" + BODY)
+    assert check() == 0
+    assert "共 3 章" in case.txt.read_text(encoding="utf-8")
+
+
+def test_alternate_library_does_not_create_default_downloads(case, tmp_path):
+    case.folder.rmdir()
+    chosen = tmp_path / "only-here"
+    path = chosen / case.txt.name
+    write_book(path)
+    assert check(library_dir=chosen) == 0
+    assert chapter_numbers(path) == [1, 2]
+    assert not case.folder.exists()
+
+
+@pytest.mark.parametrize("formats", ["txt", "epub", "both"])
+@pytest.mark.parametrize("extra", ["序章·春行", "番外·春行", "未编号的独立章节"])
+def test_extra_chapter_cannot_merge_into_preface_or_previous_body(case, formats, extra):
+    rows = [(1, "第1章", "【暂缺】"), (2, extra, BODY)]
+    if extra.startswith("序章"):
+        rows.reverse()
+    if formats != "epub":
+        TxtFormatter.export(str(case.txt), META, rows, URL)
+    if formats != "txt":
+        EpubFormatter.export(str(case.epub), META, rows, URL)
+    originals = {p: p.read_bytes() for p in (case.txt, case.epub) if p.exists()}
+    assert check() == 2
+    assert originals == {p: p.read_bytes() for p in (case.txt, case.epub) if p.exists()}
+    case.discover.assert_not_awaited()
+    case.fetch.assert_not_awaited()
+
+
+def test_failure_marker_in_prose_is_not_an_automatic_replacement(case):
+    quoted = BODY + "她在原稿上写下“【暂缺】”，合上笔记。"
+    TxtFormatter.export(str(case.txt), META, [(1, "第1章", quoted)], URL)
+    assert check() == 0
+    case.fetch.assert_awaited_once()
+    assert case.fetch.await_args.args[1] == 2
+    for path in (case.txt, case.epub):
+        assert quoted in read_book(path)[2]

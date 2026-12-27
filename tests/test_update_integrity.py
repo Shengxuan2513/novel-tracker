@@ -371,3 +371,61 @@ def test_custom_audit_threshold_applies_to_retained_and_replacement_bodies(txt, 
         assert asyncio.run(auditor.repair_file(txt)) == {"repaired": 0, "remaining": 1}
         fetch.return_value = (2, "第2章", "独立的一章。" + short)
         assert asyncio.run(auditor.repair_file(txt)) == {"repaired": 1, "remaining": 0}
+
+
+@pytest.mark.parametrize("mode", ["update", "repair"])
+@pytest.mark.parametrize("body", ["【暂缺】\n\n原有段落。", BODY + "\n请购买后阅读", BODY + "【暂缺】"])
+def test_mixed_failure_record_never_authorizes_unrelated_replacement(txt, updater, mode, body):
+    write_pair(txt, body)
+    epub = txt.with_suffix(".epub")
+    originals = txt.read_bytes(), epub.read_bytes()
+    updater._catalog.return_value = SOURCE, [row(1)]
+    updater.universal_engine.fetch_single_chapter.return_value = (1, "第1章", "陌生的新章。" * 100)
+    if mode == "repair":
+        assert repair(txt, updater) == {"repaired": 0, "remaining": 1}
+    else:
+        assert not asyncio.run(updater.update_book(txt))
+    assert originals == (txt.read_bytes(), epub.read_bytes())
+
+
+@pytest.mark.parametrize("mode", ["update", "repair"])
+def test_entire_failed_record_can_be_replaced(txt, updater, mode):
+    write_pair(txt, "【暂缺】")
+    updater._catalog.return_value = SOURCE, [row(1)]
+    updater.universal_engine.fetch_single_chapter.return_value = (1, "第1章", BODY)
+    if mode == "repair":
+        assert repair(txt, updater) == {"repaired": 1, "remaining": 0}
+    else:
+        assert asyncio.run(updater.update_book(txt))
+    assert BODY.strip() in text(txt)
+
+
+@pytest.mark.parametrize("extra", ["番外·春行", "附录：书信", "序章—回望", "第十卷 归乡"])
+def test_unrecognized_sections_protected_even_with_stale_low_count(txt, updater, extra):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", "【暂缺】"), (2, extra, BODY)])
+    txt.write_text(text(txt).replace("共 2 章", "共 1 章"), encoding="utf8")
+    before = txt.read_bytes()
+    with pytest.raises(ValueError, match="未编号"):
+        asyncio.run(updater.update_book(txt))
+    with pytest.raises(ValueError, match="未编号"):
+        repair(txt, updater)
+    assert txt.read_bytes() == before
+    updater._catalog.assert_not_awaited()
+
+
+def test_manual_repair_of_gap_still_works_when_header_counts_missing_chapter(txt, updater):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", BODY), (3, "第3章", "三。" + BODY)])
+    txt.write_text(text(txt).replace("共 2 章", "共 3 章"), encoding="utf8")
+    updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
+    assert repair(txt, updater) == {"repaired": 1, "remaining": 0}
+    assert [c.number for c in parse_document(text(txt))[1]] == [1, 2, 3]
+
+
+def test_epub_unrecognized_tail_is_not_merged_into_one_chapter(txt, updater):
+    epub = txt.with_suffix(".epub")
+    EpubFormatter.export(str(epub), META, [(1, "第1章", "【暂缺】"), (2, "无人走过的小路", BODY)])
+    before = epub.read_bytes()
+    with pytest.raises(ValueError, match="不一致"):
+        asyncio.run(updater.update_book(epub))
+    assert epub.read_bytes() == before and not txt.exists()
+    updater._catalog.assert_not_awaited()
