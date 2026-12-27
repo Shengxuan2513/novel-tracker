@@ -14,7 +14,7 @@ from core.exceptions import DataIncompleteError
 from core.formatters import EpubFormatter
 from core.pipeline import RegexCleaningPipeline
 from core.rule_extractor import RuleBasedExtractor
-from core.text_quality import is_invalid_body, is_placeholder, visible_length
+from core.text_quality import is_failure_record, is_invalid_body, is_placeholder, visible_length
 
 
 PARAGRAPH = "河水越过矮墙，裹着枯叶向桥下奔去。他撑起伞，朝屋檐下的那扇门望了一眼。"
@@ -54,16 +54,51 @@ def test_short_chapter_is_not_an_explicit_failure():
     assert RegexCleaningPipeline(min_char_length=3).clean_text(text).strip() == text
 
 
-@pytest.mark.parametrize("body", [
-    "【暂缺】", "【本章《第1章 测试》抓取异常或分页不完整，暂缺】", "(抓取异常)",
-    "（全网源站暂未获取到本章完整正文）", "【抓取异常】",
-])
+MARKERS = [
+    "【暂缺】", "【抓取异常】", "【本章《第1章 测试》抓取异常，暂缺】",
+    "【本章《第1章 《夜雨》》抓取异常或分页不完整，暂缺】",
+    "(抓取异常)", "（抓取异常）", "(该章节获取失败)", "（该章节获取失败）",
+    "(全网源站暂未获取到本章完整正文)", "（全网源站暂未获取到本章完整正文）",
+]
+
+
+@pytest.mark.parametrize("body", MARKERS + ["暂缺", "抓取异常"])
 def test_explicit_failures_are_never_complete(body):
-    assert is_placeholder(body)
+    assert is_placeholder(f"\n　 {body}\r\n")
+    assert is_failure_record(body)
     assert defective(body, threshold=1)
-    assert not ChapterStorage.valid({"title": "第1章", "complete": True, "content": PARAGRAPH * 5 + body})
     with pytest.raises(DataIncompleteError):
         RegexCleaningPipeline(min_char_length=1).clean_text(body)
+
+
+@pytest.mark.parametrize("marker", MARKERS)
+def test_quoted_failure_is_prose(marker):
+    text = PARAGRAPH * 12 + f"她在原稿上写下“{marker}”，合上笔记。"
+    assert not is_placeholder(text)
+    assert not is_failure_record(text)
+    assert not defective(text)
+    assert ChapterStorage.valid({"title": "第1章", "complete": True, "content": text})
+    assert RegexCleaningPipeline().clean_text(text).strip() == text
+
+
+@pytest.mark.parametrize("marker", MARKERS)
+def test_incomplete_cache_is_retried_without_discarding_the_original(marker):
+    for body in (PARAGRAPH * 12 + marker, marker + PARAGRAPH * 12 + marker,
+                 f"{PARAGRAPH}\r\n  {marker}\r\n{PARAGRAPH * 12}"):
+        assert defective(body)
+        assert not is_placeholder(body)
+        assert not is_failure_record(body)
+        assert not ChapterStorage.valid({"title": "第1章", "complete": True, "content": body})
+
+
+@pytest.mark.parametrize("record", [
+    "", "  \u200b \n", "【暂缺】\n(抓取异常)", "请购买后阅读", "汉语词典\n1.无：没有。",
+])
+def test_only_pure_failure_records_can_be_replaced_without_preserving_text(record):
+    assert is_invalid_body(record)
+    assert is_failure_record(record)
+    assert not is_failure_record(record + "\n" + PARAGRAPH)
+    assert not is_failure_record(PARAGRAPH + "\n" + record)
 
 
 @pytest.mark.parametrize("template", [
