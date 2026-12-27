@@ -300,11 +300,14 @@ class UniversalNovelExtractor:
         limit_chapters: Optional[int] = None,
         custom_output_dir: Optional[str] = None,
         log_callback: Optional[callable] = None,
-        author: str = ""
+        author: str = "",
+        refresh_chapters: bool = False
     ) -> Dict[str, str]:
         """
         Main entry point for universal novel extraction with incremental caching and multi-source stitching.
         """
+        if type(refresh_chapters) is not bool:
+            raise ValueError("重新获取正文应为布尔值。")
         if not isinstance(input_target, str) or not input_target.strip():
             raise ValueError("请输入书名或网址。")
         if not isinstance(author, str) or len(author) > 100:
@@ -397,7 +400,9 @@ class UniversalNovelExtractor:
             # Only read requested chapters. Use the exact rows that were validated.
             validator = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
             cached = {}
-            if known_author(book_author):
+            if refresh_chapters:
+                await _log("正在重新获取所选正文，跳过已有章节缓存。")
+            elif known_author(book_author):
                 for position, (index, title, url, number) in enumerate(target_chaps):
                     if position % 32 == 0:
                         await asyncio.sleep(0)

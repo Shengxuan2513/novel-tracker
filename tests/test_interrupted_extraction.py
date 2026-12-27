@@ -160,3 +160,12 @@ def test_download_probe_rejects_unavailable_next_page():
 
     with transport(handler), pytest.raises(NetworkProbeError):
         asyncio.run(MasterProbe().probe_catalog(FIRST))
+
+
+def test_cli_refresh_flag_and_status_for_title_containing_partial_marker(tmp_path):
+    import cli
+    paths = {"txt": str(tmp_path / "《（未完整）的旅程》.txt")}
+    with patch("cli.UniversalNovelExtractor.extract", return_value=paths) as fetch:
+        asyncio.run(cli.cmd_extract("旅程", "txt", 1, None, str(tmp_path), 2, refresh_chapters=True))
+        assert fetch.await_args.kwargs["refresh_chapters"] is True
+        asyncio.run(cli.cmd_download("旅程", None, 1, None, str(tmp_path), 2))

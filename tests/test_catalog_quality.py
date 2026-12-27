@@ -281,3 +281,31 @@ def test_source_cache_keeps_distinct_titles_inside_brackets(engine):
     assert not mentions_book(plain, "《重读《春秋》》最新章节")
     assert not mentions_book("春秋", "《重读《春秋》》最新章节")
     assert not mentions_book(marked, "《重读《春秋》》和《其他》")
+
+
+def test_refresh_only_replaces_verified_chapters_in_the_requested_range(engine):
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(1, 2)))
+    for n in (1, 2):
+        engine.storage.save_chapter("山道", n, f"第{n}章", BODY + "旧版", author="甲")
+    engine.fetch_single_chapter = UniversalNovelExtractor.fetch_single_chapter.__get__(engine)
+    with patch("core.universal_engine.fetch_complete_chapter", new=AsyncMock(return_value=BODY + "新版")) as fetch:
+        args = dict(start_chapter=2, limit_chapters=1, formats=["txt"])
+        paths = asyncio.run(engine.extract(URL, refresh_chapters=True, **args))
+        assert "新版" in Path(paths["txt"]).read_text(encoding="utf8")
+        assert engine.storage.get_chapter("山道", 1, "甲")["content"] == BODY + "旧版"
+        assert engine.storage.get_chapter("山道", 2, "甲")["content"] == BODY + "新版"
+        asyncio.run(engine.extract(URL, **args))
+        fetch.assert_awaited_once()
+
+
+def test_failed_refresh_keeps_last_saved_copy(engine):
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(1)))
+    engine.storage.save_chapter("山道", 1, "第1章", BODY, author="甲")
+    engine.fetch_single_chapter = UniversalNovelExtractor.fetch_single_chapter.__get__(engine)
+    engine.router.fallback_route = AsyncMock(side_effect=ValueError("offline"))
+    with patch("core.universal_engine.fetch_complete_chapter", new=AsyncMock(side_effect=OSError())), \
+            patch("core.universal_engine.asyncio.sleep", new=AsyncMock()):
+        assert not asyncio.run(engine.extract(URL, refresh_chapters=True))
+    assert engine.storage.get_chapter("山道", 1, "甲")["content"] == BODY

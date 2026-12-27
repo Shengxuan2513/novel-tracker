@@ -22,6 +22,7 @@ from sources.matching import AmbiguousBook, progress_candidate
 from core.tracker import NovelTracker
 from core.notifier import Notifier
 from core.downloader import NovelDownloader
+from core.extraction_jobs import result_status
 from core.universal_engine import UniversalNovelExtractor
 from core.paths import downloads_dir
 from core.catalog_quality import known_author
@@ -213,7 +214,7 @@ async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: O
     if not url:
         results = await UniversalNovelExtractor(output_dir=output, concurrency=concurrency).extract(
             novel_name, formats=["txt"], start_chapter=start, limit_chapters=limit)
-        if not results or any("（未完整）" in os.path.basename(path) for path in results.values()):
+        if result_status(results) != "completed":
             raise SystemExit(2)
         return
     downloader = NovelDownloader(output_dir=output, concurrency=concurrency)
@@ -223,11 +224,12 @@ async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: O
         start_chapter=start,
         limit_chapters=limit
     )
-    if not path or "（未完整）" in os.path.basename(path):
+    if not path or result_status({"txt": path}) != "completed":
         raise SystemExit(2)
 
 
-async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str, concurrency: int, author: str = ""):
+async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str,
+                      concurrency: int, author: str = "", refresh_chapters: bool = False):
     """Extract novel from arbitrary URL or book title into TXT/EPUB/JSON."""
     format_list = [f.strip().lower() for f in formats.split(",") if f.strip()]
     extractor = UniversalNovelExtractor(output_dir=output, concurrency=concurrency)
@@ -237,9 +239,10 @@ async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int
         formats=format_list,
         start_chapter=start,
         limit_chapters=limit,
-        custom_output_dir=output
+        custom_output_dir=output,
+        refresh_chapters=refresh_chapters,
     )
-    if not results or any("（未完整）" in os.path.basename(path) for path in results.values()):
+    if result_status(results) != "completed":
         raise SystemExit(2)
 
 
@@ -436,6 +439,7 @@ def main():
     # extract (Universal Extractor)
     p_extract = subparsers.add_parser("extract", help="通用小说提取器：输入任意小说 URL（详情/目录/单章）或书名，一键导出 TXT/EPUB/JSON")
     p_extract.add_argument("target", type=str, help="任意小说相关 URL（详情页/目录页/单章阅读页）或小说名称")
+    p_extract.add_argument("--refresh-chapters", action="store_true", help="忽略章节缓存，重新获取所选范围的正文")
     p_extract.add_argument("--author", default="", help="仅使用可核实该作者的目录，适用于同名作品")
     p_extract.add_argument("-f", "--format", type=str, default="txt,epub", help="导出格式，逗号分隔，如 txt,epub,json 或 all，默认 txt,epub")
     p_extract.add_argument("--start", type=positive_int, default=1, help="起始章节序号，默认 1")
@@ -514,7 +518,7 @@ def main():
         elif args.command == "download":
             asyncio.run(cmd_download(args.name, args.url, args.start, args.limit, args.output, args.concurrency))
         elif args.command == "extract":
-            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency, args.author))
+            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency, args.author, args.refresh_chapters))
         elif args.command in ("update-file", "update"):
             asyncio.run(cmd_update_file(args.file, args.source, args.concurrency))
         elif args.command in ("audit", "check-file"):

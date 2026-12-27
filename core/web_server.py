@@ -259,6 +259,9 @@ class WebApp:
         author = data.get("author", "")
         if not isinstance(author, str) or len(author) > 100:
             raise web.HTTPBadRequest(text="作者应为不超过 100 字的文本。")
+        refresh = data.get("refresh_chapters", False)
+        if type(refresh) is not bool:
+            raise web.HTTPBadRequest(text="重新获取正文应为布尔值。")
         formats = data.get("formats", ["epub", "txt"])
         start = data.get("start", 1)
         limit = data.get("limit")
@@ -269,7 +272,7 @@ class WebApp:
         if type(start) is not int or start < 1 or (limit is not None and (type(limit) is not int or limit < 1)):
             raise web.HTTPBadRequest(text="起始章节和章节数量必须是正整数。")
         return {
-            "input_target": target.strip(), "author": author.strip(),
+            "input_target": target.strip(), "author": author.strip(), "refresh_chapters": refresh,
             "formats": sorted(set(formats)), "start_chapter": start,
             "limit_chapters": limit, "custom_output_dir": self.output_dir,
         }

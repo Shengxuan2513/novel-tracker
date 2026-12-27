@@ -30,7 +30,7 @@
     <form id="extract-form" class="card">
       <div class="row fields">
         <label class="grow">书名或网址
-          <input id="extract-target" required maxlength="2048" placeholder="输入书名，或粘贴详情页、目录页、章节页网址">
+          <input id="extract-target" required maxlength="2048" placeholder="输入书名或粘贴小说网址">
         </label>
         <label>作者 <small>选填</small>
           <input id="extract-author" maxlength="100" placeholder="区分同名作品">
@@ -49,7 +49,10 @@
         </fieldset>
       </div>
       <div class="row submit">
-        <p class="muted">起始序号从目录第 1 项算起。范围提取和未完整结果会另存。</p>
+        <div>
+          <label class="refresh"><input id="refresh-chapters" type="checkbox"> 重新获取正文，跳过章节缓存</label>
+          <p class="muted">起始序号从目录第 1 项算起。范围提取和未完整结果会另存。</p>
+        </div>
         <button id="btn-start-extract" class="primary">开始提取</button>
       </div>
     </form>

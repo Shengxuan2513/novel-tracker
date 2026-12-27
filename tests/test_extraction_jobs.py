@@ -63,6 +63,21 @@ class TestJobs(AioHTTPTestCase):
         assert (await self.finished(second))["state"] == "completed"
         assert self.done == ["慢任务", "另一本"]
 
+    async def test_explicit_refresh_is_distinct_and_survives_retry(self):
+        args = {"target": "慢任务", "refresh_chapters": True}
+        invalid = await self.client.post("/api/jobs", json=dict(args, refresh_chapters="false"))
+        assert invalid.status == 400
+        normal = await self.submit("慢任务")
+        refresh = await self.client.post("/api/jobs", json=args)
+        refresh_id = (await refresh.json())["id"]
+        assert normal != "/api/jobs/" + refresh_id
+        assert self.webapp.queue.jobs[refresh_id].arguments["refresh_chapters"] is True
+        self.resume.set()
+        await self.finished("/api/jobs/" + refresh_id)
+        retry = await self.client.post("/api/jobs/" + refresh_id + "/retry")
+        job = self.webapp.queue.jobs[(await retry.json())["id"]]
+        assert job.arguments["refresh_chapters"] is True
+
     async def test_cancel_queued_and_running_then_retry(self):
         first = await self.submit("慢任务")
         second = await self.submit("另一本")

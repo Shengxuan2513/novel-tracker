@@ -86,7 +86,8 @@ fieldset { border: none; min-width: 0 }
   border: 1px solid var(--border); border-radius: 8px; padding: 10px 5px; cursor: pointer;
 }
 .formats label:has(:checked) { color: var(--accent); background: var(--tint); border-color: var(--accent) }
-.formats input { margin: 0; width: 16px; height: 16px; accent-color: var(--action) }
+.refresh { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 14px; cursor: pointer }
+.refresh input, .formats input { margin: 0; width: 16px; height: 16px; accent-color: var(--action) }
 .submit { padding-top: 20px; border-top: 1px solid var(--border) }
 small, .muted, .guide p, .empty, dt { color: var(--muted); font-weight: 400 }
 small { margin-left: 6px }
@@ -126,6 +127,10 @@ code { padding: 2px 6px; background: var(--bg); border-radius: 3px }
   .bar { flex-direction: column; align-items: flex-start; gap: 12px; padding: 13px 0 }
   nav { width: 100%; gap: 2px }
   nav a { font-size: 14px; padding: 7px 8px }
+  @media (max-width: 390px) {
+    nav { justify-content: space-between }
+    nav a { font-size: 13px; padding: 10px 4px }
+  }
   main { padding-top: 22px }
   h1 { font-size: 24px }
   .card { padding: 18px }

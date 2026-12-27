@@ -140,11 +140,13 @@ byId('extract-form').onsubmit = event => {
     if (!formats.length) return showToast('请至少选择一种格式。');
     const task = {
         target, formats, author: byId('extract-author').value.trim(),
+        refresh_chapters: byId('refresh-chapters').checked,
         start: byId('extract-start').valueAsNumber,
         limit: byId('extract-limit').valueAsNumber || null
     };
     run(start, async () => {
         selectedJob = (await request('/api/jobs', task)).id;
+        byId('refresh-chapters').checked = false;
         await refreshJobs();
     });
 };
