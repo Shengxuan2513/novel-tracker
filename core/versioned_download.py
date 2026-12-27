@@ -3,10 +3,12 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import threading
 
-_LOCK = threading.Lock()
+# Bound lock storage while letting readers of unrelated books copy in parallel.
+_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def file_version(stat):
@@ -25,15 +27,19 @@ def snapshot_file(path, version):
     Snapshots remain until explicitly removed while the server is stopped.
     """
     path = Path(path)
-    with _LOCK:
+    key = hashlib.sha256((str(path.resolve()) + ":" + version).encode()).hexdigest()
+    with _LOCKS[int(key[:2], 16) % len(_LOCKS)]:
         current = path.stat()
         if file_version(current) != version:
             raise StaleDownload
         cache = path.parent / ".download-snapshots"
         cache.mkdir(exist_ok=True)
-        key = hashlib.sha256((str(path.resolve()) + ":" + version).encode()).hexdigest()
         target = cache / (key + path.suffix)
-        if target.is_file():
+        try:
+            saved = target.lstat()
+        except FileNotFoundError:
+            saved = None
+        if saved and stat.S_ISREG(saved.st_mode) and file_version(saved) == version:
             return target
         temporary = None
         try:
