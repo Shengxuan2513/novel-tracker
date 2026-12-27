@@ -10,9 +10,9 @@
     "title_selector": "h1.title, .chapter-title",
     "body_selector": "#content, .article-content, .read-content",
     "remove_selectors": ["script", "style", ".ad", ".banner", ".page-nav"],
-    "clean_regexes": [
-      "51小说.*无弹窗.*",
-      "51read\\.org"
+    "clean_line_regexes": [
+      "51小说[\\s:：|_-]*无弹窗(?:[\\s:：]*(?:https?://)?(?:www\\.)?51read\\.org/?)?[。！!]*",
+      "(?:https?://)?(?:www\\.)?51read\\.org/?"
     ]
   }
 }

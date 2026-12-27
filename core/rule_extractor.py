@@ -14,6 +14,20 @@ from core.parser import extract_chapter_number
 from core.heuristic_extractor import HeuristicExtractor
 
 
+def _select_body(soup, selector):
+    # A CSS selector list returns matches in document order. Built-in rules
+    # instead list simple IDs/classes from most specific to least specific.
+    # Keep complex custom selectors intact (e.g. :is(...) or [attr="a,b"]).
+    choices = selector.split(",")
+    if not all(re.fullmatch(r"[.#][\w-]+", choice.strip()) for choice in choices):
+        return soup.select_one(selector)
+    for choice in choices:
+        body = soup.select_one(choice.strip())
+        if body is not None:
+            return body
+    return None
+
+
 class RuleBasedExtractor:
     def __init__(self, rules_dir: Optional[str] = None):
         if rules_dir is None:
@@ -118,7 +132,7 @@ class RuleBasedExtractor:
                 el.decompose()
 
         # 2. Extract body
-        body = soup.select_one(body_sel)
+        body = _select_body(soup, body_sel)
         if not body:
             return None
 
@@ -126,7 +140,7 @@ class RuleBasedExtractor:
         # remain attached to its sentence, including inside a paragraph.
         for br in body.find_all("br"):
             br.replace_with("\n")
-        for paragraph in body.find_all("p"):
+        for paragraph in body.find_all(["p", "div", "section", "blockquote", "li", "h1", "h2"]):
             paragraph.insert_before("\n")
             paragraph.insert_after("\n")
 
@@ -136,7 +150,11 @@ class RuleBasedExtractor:
         for pat in cont_rule.get("clean_regexes", []):
             raw_text = re.sub(pat, "", raw_text, flags=re.IGNORECASE)
 
-        lines = [line.strip() for line in raw_text.split("\n") if line.strip()]
+        # Whole-line promotions must not eat quoted text or a story's use of
+        # a URL. Keep clean_regexes for existing custom rules and inline tails.
+        ads = [re.compile(pattern, re.I) for pattern in cont_rule.get("clean_line_regexes", [])]
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        lines = [line for line in lines if not any(ad.fullmatch(line) for ad in ads)]
         clean_text = "\n\n".join(lines)
 
         return clean_text if len(clean_text) >= 50 else None

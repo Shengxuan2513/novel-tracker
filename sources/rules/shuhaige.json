@@ -10,9 +10,9 @@
     "title_selector": ".bookname h1, h1",
     "body_selector": "#content",
     "remove_selectors": ["script", "style", ".bottem", ".ad"],
-    "clean_regexes": [
-      "书海阁.*最新章节.*",
-      "shuhaige\\.net"
+    "clean_line_regexes": [
+      "书海阁[\\s:：|_-]*最新章节(?:[\\s:：]*(?:https?://)?(?:www\\.)?shuhaige\\.net/?)?[。！!]*",
+      "(?:https?://)?(?:www\\.)?shuhaige\\.net/?"
     ]
   }
 }
