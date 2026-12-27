@@ -98,7 +98,7 @@ class IncrementalNovelUpdater:
             async def worker():
                 for number, (index, chapter_title, url) in pending:
                     _, _, content = await self.universal_engine.fetch_single_chapter(
-                        title, index, chapter_title, url, semaphore, persist=False, client=client)
+                        title, index, chapter_title, url, semaphore, persist=False, client=client, book_author=author)
                     original = local.get(number)
                     if can_replace(original, content):
                         successful[number] = Chapter(number, original.title if original else chapter_title, content)

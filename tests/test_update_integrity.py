@@ -255,3 +255,26 @@ def test_failure_cancels_other_workers_and_preserves_files(txt, updater):
     asyncio.run(run())
     assert txt.read_bytes() == before
     assert not Path(str(txt) + ".bak").exists()
+
+
+@pytest.mark.parametrize("mode", ["update", "repair"])
+def test_contradictory_chapter_author_never_reaches_body_extraction(txt, mode):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", BODY), (3, "第3章", BODY)])
+    original = txt.read_bytes()
+    update = IncrementalNovelUpdater()
+    update._catalog = AsyncMock(return_value=(SOURCE, [row(1), row(2), row(3)]))
+    engine = update.universal_engine
+    engine.router.fallback_route = AsyncMock(return_value=(None, ""))
+    html = '<meta property="og:novel:author" content="不同作者"><h1>第2章</h1>'
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, text=html))
+    client = httpx.AsyncClient
+
+    with patch("httpx.AsyncClient", side_effect=lambda **kw: client(transport=transport, **kw)), \
+            patch.object(engine.extractor, "extract_article_text", return_value=BODY) as extract:
+        if mode == "update":
+            assert not asyncio.run(update.update_book(txt))
+        else:
+            assert repair(txt, update) == {"repaired": 0, "remaining": 1}
+    extract.assert_not_called()
+    assert txt.read_bytes() == original
+    assert not txt.with_suffix(".epub").exists()

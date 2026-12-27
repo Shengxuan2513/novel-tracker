@@ -9,7 +9,7 @@ from core.book_document import HEADING, defective, parse_document, read_book, re
 from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
 from core.parser import SPECIAL_CHAPTERS
-from core.text_quality import is_invalid_body
+from core.text_quality import compact_text, is_invalid_body
 
 
 # Bound the number of individual gap records that an accidental large chapter
@@ -132,7 +132,7 @@ def can_replace(previous, body, threshold=350):
         return True
     # A short but valid chapter is not proof of truncation. A replacement
     # must still contain its original text, disregarding page layout.
-    return re.sub(r"\s+", "", previous.body) in re.sub(r"\s+", "", body)
+    return compact_text(previous.body) in compact_text(body)
 
 
 def render_update(header, chapters, title, author, source_url, complete):
