@@ -275,3 +275,14 @@ def test_continuation_buttons_must_include_second_half(label):
 def test_inner_title_brackets_are_part_of_the_name(label):
     (meta, _), _ = catalog(label + '<a href="/a">第1章</a>')
     assert meta["title"] == "重读《春秋》"
+
+
+@pytest.mark.parametrize("encoding,header", [
+    ("utf-8", "text/html; charset=UTF-8"), ("utf-8", "text/html; charset=utf8"),
+    ("utf-8-sig", "text/html"), ("utf-8-sig", "text/html; charset=GBK"),
+    ("gbk", "text/html; charset=utf-8"),
+])
+def test_stale_charset_tag_cannot_silently_corrupt_utf8(encoding, header):
+    html = '<meta charset="gbk"><h1>青山</h1>'
+    response = httpx.Response(200, content=html.encode(encoding), headers={"Content-Type": header})
+    assert safe_decode_response(response) == html

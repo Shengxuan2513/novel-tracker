@@ -17,7 +17,15 @@ def safe_decode_response(resp: httpx.Response) -> str:
     """Accurately decodes HTTP response detecting GBK/GB2312/GB18030/UTF-8 charsets."""
     head = resp.content[:2000].decode("latin-1")
     match = re.search(r"""charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)""", head, re.I)
-    declared = match.group(1) if match else resp.charset_encoding
+    http_encoding = (resp.charset_encoding or "").lower()
+    declared = match.group(1) if match else http_encoding
+    # A stale GBK meta tag can silently decode valid UTF-8 as different Chinese
+    # characters. Honour a BOM or an explicit UTF-8 response before such a tag.
+    if resp.content.startswith(b"\xef\xbb\xbf") or http_encoding in ("utf-8", "utf8"):
+        try:
+            return resp.content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
     # httpx.encoding defaults to UTF-8 even for a missing header. Replacing
     # invalid bytes there would make a later GB18030 fallback unreachable.
     encodings = ["utf-8-sig", "gb18030"]
