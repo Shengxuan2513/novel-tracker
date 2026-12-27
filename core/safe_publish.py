@@ -3,6 +3,7 @@ import asyncio
 import json
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -50,6 +51,57 @@ def _validate(path):
     elif path.suffix.lower() == ".json":
         with path.open(encoding="utf-8") as file:
             json.load(file)
+
+
+def _same_bytes(left, right):
+    while True:
+        chunk = left.read(128 * 1024)
+        if chunk != right.read(128 * 1024):
+            return False
+        if not chunk:
+            return True
+
+
+def _same_edition(target, staged):
+    """Keep the last distinct backup and live download links on a no-op export."""
+    if target.suffix.lower() != ".epub":
+        if target.stat().st_size != staged.stat().st_size:
+            return False
+        with target.open("rb") as left, staged.open("rb") as right:
+            return _same_bytes(left, right)
+
+    # EPUB rebuilds assign a fresh package UUID, modification time and ZIP
+    # timestamps. Ignore only formatter-generated metadata in the two XML files.
+    def normalize(name, data):
+        if name == "OEBPS/content.opf":
+            data = re.sub(rb'(<dc:identifier id="BookID">urn:uuid:)[0-9a-f-]{36}(</dc:identifier>)',
+                          rb'\1\2', data, count=1)
+            return re.sub(rb'(<meta property="dcterms:modified">)[0-9T:Z-]{20}(</meta>)',
+                          rb'\1\2', data, count=1)
+        return re.sub(rb'(<meta name="dtb:uid" content="urn:uuid:)[0-9a-f-]{36}("/>)',
+                      rb'\1\2', data, count=1)
+
+    try:
+        with zipfile.ZipFile(target) as left, zipfile.ZipFile(staged) as right:
+            if left.namelist() != right.namelist():
+                return False
+            for item in right.infolist():
+                name = item.filename
+                original = left.getinfo(name)
+                if original.file_size != item.file_size or original.compress_type != item.compress_type:
+                    return False
+                if name in ("OEBPS/content.opf", "OEBPS/toc.ncx"):
+                    if normalize(name, left.read(name)) != normalize(name, right.read(item)):
+                        return False
+                else:
+                    if original.CRC != item.CRC:
+                        return False
+                    with left.open(original) as a, right.open(item) as b:
+                        if not _same_bytes(a, b):
+                            return False
+        return True
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        return False
 
 
 @contextmanager
@@ -109,11 +161,17 @@ def publish_outputs(paths, expected=None, *, cancelled=None):
                     lock = _LOCKS.setdefault(str(target), threading.RLock())
                 locks.enter_context(lock)
                 locks.enter_context(_process_lock(target))
-            if expected is not None:
-                for target in targets:
-                    if file_state(target) != expected[str(target)]:
-                        raise ConcurrentBookChange("书籍已被另一任务更新，请重新执行；本次未覆盖文件。")
-            for target in targets:
+
+            def check_expected():
+                if expected is not None:
+                    for target in targets:
+                        if file_state(target) != expected[str(target)]:
+                            raise ConcurrentBookChange("书籍已被另一任务更新，请重新执行；本次未覆盖文件。")
+
+            check_expected()
+            changed = [target for target in targets
+                       if not target.exists() or not _same_edition(target, staged[target])]
+            for target in changed:
                 if target.exists():
                     original = _temporary(target)
                     originals[target] = original
@@ -121,14 +179,16 @@ def publish_outputs(paths, expected=None, *, cancelled=None):
                     backup = _temporary(target)
                     backups[target] = backup
                     shutil.copyfile(original, backup)
+            # An external editor may have saved changes while a large book was copied.
+            check_expected()
             # After this point finish the transaction, including rollback if needed.
             if cancelled is not None and cancelled.is_set():
                 raise asyncio.CancelledError()
             for target, backup in backups.items():
                 os.replace(backup, str(target) + ".bak")
             try:
-                for target, path in staged.items():
-                    os.replace(path, target)
+                for target in changed:
+                    os.replace(staged[target], target)
                     replaced.append(target)
             except BaseException:
                 for target in reversed(replaced):
