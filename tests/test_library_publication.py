@@ -186,6 +186,42 @@ def test_publication_boundary_across_live_routes(tmp_path, monkeypatch):
     assert calls and loop_thread not in calls
 
 
+def test_webdav_ranges_never_mix_equal_size_editions(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOVEL_TRACKER_DATA_DIR", str(tmp_path / "data"))
+    app = WebApp(output_dir=str(tmp_path))
+    path = tmp_path / "山路 50% & 海.txt"
+    old, new = "旧版流云".encode(), "新版暮雨".encode()
+    path.write_bytes(old)
+    initial = path.stat().st_mtime_ns
+
+    async def href(client):
+        response = await client.request("PROPFIND", "/webdav", headers={"Depth": "1"})
+        assert response.status == 207
+        tree = ET.fromstring(await response.read())
+        return tree.findall("d:response/d:href", NS)[1].text
+
+    async def run():
+        async with TestClient(TestServer(app.create_app())) as client:
+            original = await href(client)
+            first = await client.get(original, headers={"Range": "bytes=0-5"})
+            assert first.status == 206
+            assert await first.read() == old[:6]
+            path.write_bytes(new)
+            os.utime(path, ns=(initial, initial + 2_000_000_000))
+            stale = await client.get(original, headers={"Range": "bytes=6-"})
+            assert stale.status == 410
+            await stale.read()
+            latest = await href(client)
+            assert latest == stale.headers["X-NovelTracker-Latest-URL"] != original
+            tail = await client.get(latest, headers={"Range": "bytes=6-"})
+            assert tail.status == 206
+            assert await tail.read() == new[6:]
+            legacy = await client.get("/api/download/" + urllib.parse.quote(path.name))
+            assert await legacy.read() == new
+
+    asyncio.run(run())
+
+
 def test_opds_reports_incomplete_epub_after_partial_update_and_clears_on_repair(tmp_path):
     path = tmp_path / "《重读《春秋》》.epub"
     meta = {"title": "重读《春秋》", "author": "甲"}

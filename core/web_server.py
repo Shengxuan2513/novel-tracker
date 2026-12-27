@@ -18,6 +18,7 @@ from core.extraction_jobs import ExtractionQueue, result_status
 from core.parser import SPECIAL_CHAPTERS
 from core.catalog_quality import known_author, matches_book
 from core.library_files import iter_library_files, is_library_file
+from core.versioned_download import file_version
 from sources.manager import SourceManager
 from sources.matching import AmbiguousBook, progress_candidate
 from core.notifier import NotificationConfigError, NotificationDeliveryError, Notifier
@@ -211,7 +212,7 @@ class WebApp:
         return web.json_response({"files": file_list})
 
     async def handle_download_file(self, request: web.Request) -> web.Response:
-        from core.versioned_download import file_version, snapshot_file, StaleDownload
+        from core.versioned_download import snapshot_file, StaleDownload
 
         # aiohttp has decoded the parameter once; literal percent names stay literal.
         filename = request.match_info["filename"]
@@ -455,7 +456,7 @@ class WebApp:
                         quoted_name = urllib.parse.quote(fname)
 
                         responses.append(f"""  <D:response>
-    <D:href>/api/download/{quoted_name}</D:href>
+    <D:href>/api/download/version/{file_version(stat)}/{quoted_name}</D:href>
     <D:propstat>
       <D:prop>
         <D:displayname>{escape(fname)}</D:displayname>
