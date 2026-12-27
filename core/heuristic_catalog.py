@@ -102,8 +102,9 @@ class HeuristicCatalogExtractor:
                 meta["author"] = m.group(1).strip()
 
         if meta["title"]:
-            meta["title"] = re.sub(r'^\s*(\d+(\.\d+)?)?[万千]?字\s*', '', meta["title"]).strip()
-            meta["title"] = re.sub(r'(?:最新章节|全文阅读|小说|TXT下载|在线阅读|无弹窗|章节列表|目录).*$', '', meta["title"]).strip()
+            title = re.sub(r'^\s*\d+(?:\.\d+)?[万千]?字\s+', '', meta["title"]).strip()
+            title = re.sub(r'(?:最新章节|全文阅读|TXT下载|在线阅读|无弹窗|章节列表|章节目录|目录)$', '', title)
+            meta["title"] = title.rstrip(" _-").strip("《》")
 
         if any(k in meta["author"] for k in ("实时更新", "网友提供", "同步", "免费", "章节")):
             meta["author"] = "未知"
