@@ -184,3 +184,34 @@ def test_publication_boundary_across_live_routes(tmp_path, monkeypatch):
 
     asyncio.run(run())
     assert calls and loop_thread not in calls
+
+
+def test_opds_reports_incomplete_epub_after_partial_update_and_clears_on_repair(tmp_path):
+    path = tmp_path / "《重读《春秋》》.epub"
+    meta = {"title": "重读《春秋》", "author": "甲"}
+    chapters = [(1, "第1章", "原文" * 300), (2, "第2章", "【暂缺】")]
+    EpubFormatter.export(str(path), dict(meta, complete=False), chapters)
+    partial = entries(tmp_path)[0]
+    assert "未完整" in partial.findtext("a:summary", namespaces=NS)
+    assert partial.findtext("a:title", namespaces=NS) == meta["title"]
+    assert partial.findtext("a:author/a:name", namespaces=NS) == "甲"
+    chapters[1] = 2, "第2章", "修复正文" * 150
+    EpubFormatter.export(str(path), dict(meta, complete=True), chapters)
+    assert "未完整" not in entries(tmp_path)[0].findtext("a:summary", namespaces=NS)
+
+
+def test_epub_range_has_sequential_navigation_and_one_identifier(tmp_path):
+    path = tmp_path / "range.epub"
+    rows = [(n, f"第{n}章", "一段正文") for n in (101, 102, 103)]
+    EpubFormatter.export(str(path), {"title": "晴日"}, rows)
+    with zipfile.ZipFile(path) as archive:
+        package = ET.fromstring(archive.read("OEBPS/content.opf"))
+        navigation = ET.fromstring(archive.read("OEBPS/toc.ncx"))
+        uid = navigation.find(".//{*}meta[@name='dtb:uid']").get("content")
+        assert uid == package.findtext(".//{*}identifier")
+        points = navigation.findall(".//{*}navPoint")
+        assert [p.get("playOrder") for p in points] == ["1", "2", "3"]
+        for point, (number, title, _) in zip(points, rows):
+            target = point.find("{*}content").get("src")
+            assert target == f"chapter_{number}.xhtml"
+            assert ET.fromstring(archive.read("OEBPS/" + target)).findtext(".//{*}h1") == title

@@ -19,6 +19,8 @@ from typing import List, Optional
 from xml.sax.saxutils import escape, quoteattr
 
 from core.book_document import HEADING
+from core.catalog_quality import BOOK_IN_TITLE
+from core.formatters import EpubFormatter
 from core.library_files import iter_library_files
 from core.versioned_download import file_version
 from core.paths import downloads_dir as default_downloads_dir
@@ -95,22 +97,26 @@ _AUTHOR = re.compile(r"^[ \t　]*作[ \t　]*者(?:[ \t　]*[：:]|[ \t　]+)([^
 _INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
-def _epub_creator(path):
+def _epub_metadata(path):
     """Read only the package metadata. Never load the spine or chapter bodies."""
     with zipfile.ZipFile(path) as archive:
         with archive.open("META-INF/container.xml") as file:
             container = ET.fromstring(file.read(256 * 1024))
         root = container.find(".//{*}rootfile")
         if root is None:
-            return ""
+            return "", False
+        author, partial = "", False
         with archive.open(root.attrib["full-path"]) as package:
             # Stop when metadata ends, even for a manifest with thousands of items.
             for _, node in ET.iterparse(package):
-                if node.tag == "{http://purl.org/dc/elements/1.1/}creator" and node.text:
-                    return node.text.strip()
+                if node.tag == "{http://purl.org/dc/elements/1.1/}creator" and node.text and not author:
+                    author = node.text.strip()
+                if (node.tag == "{http://purl.org/dc/elements/1.1/}description"
+                        and node.text == EpubFormatter.INCOMPLETE_DESCRIPTION):
+                    partial = True
                 if node.tag.rsplit("}", 1)[-1] == "metadata":
                     break
-    return ""
+    return author, partial
 
 
 @lru_cache(maxsize=8192)
@@ -119,7 +125,8 @@ def _metadata(path, version, inode, changed):
     partial = path.stem.endswith("（未完整）")
     if path.suffix.lower() == ".epub":
         try:
-            author = _epub_creator(path)
+            author, marked = _epub_metadata(path)
+            partial = partial or marked
         except (zipfile.BadZipFile, LookupError, ET.ParseError, RuntimeError, ValueError, zlib.error):
             # Keep the rest of the catalog usable if one ebook lacks valid metadata.
             author = ""
@@ -144,7 +151,8 @@ def _opds_entry(path, host):
     version = file_version(info)
     author, partial = _metadata(path, version, info.st_ino, info.st_ctime_ns)
     mtime = datetime.fromtimestamp(info.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    title = re.sub(r"[《》]", "", path.stem).strip()
+    wrapped = BOOK_IN_TITLE.match(path.stem)
+    title = (wrapped[1] + path.stem[wrapped.end():] if wrapped else path.stem).strip()
     mime = "application/epub+zip" if path.suffix.lower() == ".epub" else "text/plain"
     encoded = urllib.parse.quote(path.name, safe="")
     url = f"{host}/api/download/version/{version}/{encoded}"
