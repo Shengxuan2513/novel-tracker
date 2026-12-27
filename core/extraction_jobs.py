@@ -7,6 +7,9 @@ from pathlib import Path
 import os
 from uuid import uuid4
 
+from core.library_files import is_library_file
+from core.versioned_download import file_version
+
 
 ACTIVE = {"queued", "running", "cancelling"}
 
@@ -27,6 +30,7 @@ class ExtractionJob:
     created: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
     messages: deque = field(default_factory=lambda: deque(maxlen=150))
     files: list = field(default_factory=list)
+    versions: dict = field(default_factory=dict)
 
     def snapshot(self, detail=False):
         data = {
@@ -35,6 +39,7 @@ class ExtractionJob:
         }
         if detail:
             data["messages"] = list(self.messages)
+            data["versions"] = dict(self.versions)
         return data
 
 
@@ -90,6 +95,14 @@ class ExtractionQueue:
                 engine = self.factory()
                 paths = await engine.extract(**job.arguments, log_callback=log)
                 job.files = [Path(path).name for path in (paths or {}).values()]
+                for name in job.files:
+                    path = Path(self.directory, name)
+                    try:
+                        if is_library_file(path):
+                            job.versions[name] = file_version(path.stat())
+                    except OSError:
+                        # An external move must not turn a successful export into a failure.
+                        continue
                 job.state = result_status(paths)
                 if job.state == "failed":
                     await log("未生成有效文件，请核对书名、作者或目录网址。")

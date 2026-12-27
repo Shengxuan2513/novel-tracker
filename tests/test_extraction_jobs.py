@@ -2,6 +2,7 @@
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 from unittest.mock import AsyncMock, patch
 
@@ -62,6 +63,23 @@ class TestJobs(AioHTTPTestCase):
         self.resume.set()
         assert (await self.finished(second))["state"] == "completed"
         assert self.done == ["慢任务", "另一本"]
+
+    async def test_job_download_is_bound_to_the_published_version(self):
+        directory = Path(self.webapp.output_dir)
+        output = directory / "example.txt"
+        output.write_bytes(b"original")
+        self.webapp.queue = ExtractionQueue(
+            lambda: SimpleNamespace(extract=AsyncMock(return_value={"txt": str(output)})),
+            directory)
+        url = await self.submit("雨声")
+        job = await self.finished(url)
+        version = job["versions"]["example.txt"]
+        link = "/api/download/version/" + version + "/example.txt"
+        assert await (await self.client.get(link)).read() == b"original"
+        output.write_bytes(b"new")
+        assert (await self.client.get(link)).status == 410
+        detail = await (await self.client.get(url)).json()
+        assert detail["versions"] == job["versions"]
 
     async def test_explicit_refresh_is_distinct_and_survives_retry(self):
         args = {"target": "慢任务", "refresh_chapters": True}

@@ -95,7 +95,9 @@ small { margin-left: 6px }
 .badge { font: 600 12px/1.7 system-ui; border-radius: 6px; padding: 3px 8px; color: var(--accent); background: var(--tint) }
 .warning { color: var(--warning) }
 #job-controls { margin: 12px 0 }
-#job-controls + .muted { margin-top: 10px }
+#job-files { gap: 12px; flex-wrap: wrap; margin: 12px 0 }
+#job-files a { background: var(--tint); border-radius: 8px; padding: 8px 12px; font-weight: 600 }
+#job-files + .muted { margin-top: 10px }
 #log-box {
   margin-top: 15px; background: #122529; color: #d5e9e4; border-radius: 10px; padding: 18px;
   min-height: 180px; max-height: 45vh; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -135,6 +137,8 @@ code { padding: 2px 6px; background: var(--bg); border-radius: 3px }
   h1 { font-size: 24px }
   .card { padding: 18px }
   .row, .fields { gap: 12px }
+  #job-files { gap: 8px }
+  #job-files a { font-size: 14px; padding: 10px 7px }
   #follow-form { flex-wrap: wrap }
   #follow-name { flex-basis: 100% }
   .fields { flex-wrap: wrap }

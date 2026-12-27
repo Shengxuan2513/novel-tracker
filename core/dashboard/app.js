@@ -74,6 +74,19 @@ const states = {queued: '排队中', running: '提取中', cancelling: '正在�
 const active = state => ['queued', 'running', 'cancelling'].includes(state);
 let refreshTimer, selectedJob = '', revision = 0;
 
+function jobFiles(job) {
+    const results = byId('job-files');
+    results.replaceChildren();
+    for (const [name, version] of Object.entries(job?.versions || {})) {
+        const link = create('a', '下载 ' + name.split('.').pop().toUpperCase());
+        link.href = '/api/download/version/' + encodeURIComponent(version) + '/' + encodeURIComponent(name);
+        link.download = name;
+        link.title = name;
+        results.append(link);
+    }
+    results.hidden = !results.childElementCount;
+}
+
 async function refreshJobs() {
     const initial = ++revision;
     clearTimeout(refreshTimer);
@@ -83,6 +96,7 @@ async function refreshJobs() {
         byId('job-controls').hidden = jobs.length === 0;
         if (!jobs.length) {
             selectedJob = '';
+            jobFiles(null);
             statusBadge.textContent = '待开始';
             log.textContent = '开始提取后，可在这里查看进度和异常章节。';
             return;
@@ -98,6 +112,7 @@ async function refreshJobs() {
             list.dataset.index = index;
         }
         list.value = selectedJob;
+        jobFiles(job);
         byId('cancel-job').hidden = !active(job.state);
         byId('retry-job').hidden = active(job.state);
         statusBadge.textContent = states[job.state];
@@ -110,6 +125,7 @@ async function refreshJobs() {
         if (jobs.some(item => active(item.state))) refreshTimer = setTimeout(refreshJobs, 1200);
     } catch (error) {
         if (initial !== revision) return;
+        jobFiles(null);
         statusBadge.textContent = '连接中断';
         log.textContent = error.message + '。恢复服务后，请刷新任务。';
     }
