@@ -5,7 +5,8 @@ import os
 import re
 import tempfile
 from datetime import datetime
-from core.catalog_quality import unwrap_title
+from urllib.parse import urlsplit
+from core.catalog_quality import known_author, unwrap_title
 from core.parser import NUMBERED_CHAPTER_PATTERN, extract_chapter_number
 from core.text_quality import is_invalid_body, visible_length
 
@@ -15,6 +16,23 @@ def chapter_identity(title):
     tail = re.sub(rf"^{NUMBERED_CHAPTER_PATTERN}", "", title.strip())
     tail = re.sub(r"^Chapter\s*\d+", "", tail, flags=re.I)
     return number, re.sub(r"[\W_]+", "", tail).casefold()
+
+
+def _read_row(path, book_name, index, author):
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("index") != index:
+        return None
+    if "book_name" in data and data["book_name"] != unwrap_title(book_name):
+        return None
+    if not isinstance(data.get("author", ""), str):
+        return None
+    if known_author(data.get("author")) != known_author(author):
+        return None
+    return data
 
 
 class ChapterStorage:
@@ -57,6 +75,20 @@ class ChapterStorage:
             return False
         return True
 
+    @classmethod
+    def reusable(cls, data, expected_url, title=None, min_chars=100, number=None):
+        """Old rows flattened inner title brackets. Require the exact chapter URL."""
+        if isinstance(data, dict) and "book_name" not in data:
+            if not isinstance(expected_url, str) or not expected_url or data.get("url") != expected_url:
+                return False
+            try:
+                parsed = urlsplit(expected_url)
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    return False
+            except ValueError:
+                return False
+        return cls.valid(data, title, min_chars, number)
+
     def get_cached_indices(self, book_name, author="", expected_chapters=None, min_chars=100):
         expected = {row[0]: row for row in expected_chapters} if expected_chapters is not None else None
         indices = set()
@@ -66,32 +98,33 @@ class ChapterStorage:
             if data is None or (expected is not None and index not in expected):
                 continue
             wanted = expected[index] if expected is not None else None
-            if self.valid(data, title=wanted[1] if wanted else None,
-                          number=wanted[3] if wanted else None, min_chars=min_chars):
+            if self.reusable(data, wanted[2] if wanted else None, title=wanted[1] if wanted else None,
+                             number=wanted[3] if wanted else None, min_chars=min_chars):
                 indices.add(index)
         return indices
 
     def get_chapter(self, book_name, index, author=""):
         # A cache miss must not create a book directory or touch it for every row.
-        path = os.path.join(self.base_storage_dir, self._get_book_key(book_name, author),
-                            "chapters", f"{index:05d}.json")
-        try:
-            with open(path, encoding="utf-8") as file:
-                data = json.load(file)
-                if not isinstance(data, dict):
-                    return None
-                # Older cache rows have no book name. Preserve compatible
-                # paths, but never fall back to a flattened nested title.
-                if "book_name" in data and data["book_name"] != unwrap_title(book_name):
-                    return None
-                return data
-        except (FileNotFoundError, ValueError):
-            return None
+        directory = os.path.join(self.base_storage_dir, self._get_book_key(book_name, author), "chapters")
+        filename = f"{index:05d}.json"
+        row = _read_row(os.path.join(directory, filename), book_name, index, author)
+        if row is not None and "book_name" in row:
+            return row
+        # Keep legacy records available for inspection and rollback. A newly
+        # fetched, identified copy takes precedence without replacing the old one.
+        current = _read_row(os.path.join(directory, "verified", filename), book_name, index, author)
+        return current if current is not None and "book_name" in current else row
 
     def save_chapter(self, book_name, index, title, content, url="", source_domain="",
                      complete=True, author=""):
         directory = self.get_chapters_dir(book_name, author)
         path = os.path.join(directory, f"{index:05d}.json")
+        if os.path.exists(path):
+            previous = _read_row(path, book_name, index, author)
+            if previous is None or "book_name" not in previous:
+                directory = os.path.join(directory, "verified")
+                os.makedirs(directory, exist_ok=True)
+                path = os.path.join(directory, f"{index:05d}.json")
         payload = {"book_name": unwrap_title(book_name),
                    "index": index, "title": title.strip(), "content": content,
                    "url": url.strip(), "source_domain": source_domain.strip(),
@@ -109,7 +142,11 @@ class ChapterStorage:
     def load_all_chapters(self, book_name, author=""):
         chapters = []
         directory = self.get_chapters_dir(book_name, author)
-        for filename in sorted(os.listdir(directory)):
+        names = set(os.listdir(directory))
+        verified = os.path.join(directory, "verified")
+        if os.path.isdir(verified):
+            names.update(os.listdir(verified))
+        for filename in sorted(names):
             if not filename.endswith(".json"):
                 continue
             try:

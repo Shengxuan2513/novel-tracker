@@ -198,7 +198,7 @@ class UniversalNovelExtractor:
             # A supplied task validator already includes the validated cache snapshot.
             if validator is None and persist and known_author(book_author):
                 cached = self.storage.get_chapter(novel_name, chap_index, book_author)
-                if cached and self.storage.valid(cached, chap_title, self.pipeline.min_char_length):
+                if cached and self.storage.reusable(cached, chap_url, chap_title, self.pipeline.min_char_length):
                     return (chap_index, cached.get("title", chap_title), cached["content"])
             validator = validator or self.pipeline.validator
             own_client = client is None
@@ -407,7 +407,7 @@ class UniversalNovelExtractor:
                     if position % 32 == 0:
                         await asyncio.sleep(0)
                     row = self.storage.get_chapter(novel_name_for_tasks, index, book_author)
-                    if self.storage.valid(row, title, self.pipeline.min_char_length, number):
+                    if self.storage.reusable(row, url, title, self.pipeline.min_char_length, number):
                         try:
                             validator.validate_and_record(title, row["content"], url)
                         except DataIncompleteError:
