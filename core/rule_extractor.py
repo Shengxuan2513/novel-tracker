@@ -149,9 +149,12 @@ class RuleBasedExtractor:
         return result
 
     def extract_content(self, html: str, url: str = "") -> Optional[str]:
-        """
-        Extract clean chapter content using matched rule.
-        """
+        """Keep the original minimum length for standalone rule callers."""
+        text = self.extract_page_content(html, url)
+        return text if text is not None and len(text) >= 50 else None
+
+    def extract_page_content(self, html: str, url: str = "") -> Optional[str]:
+        """Return the matched page text, including an empty string, or None for no match."""
         rule = self.get_rule_for_url(url)
         if not rule or "content" not in rule:
             return None
@@ -192,9 +195,7 @@ class RuleBasedExtractor:
         ads = [re.compile(pattern, re.I) for pattern in cont_rule.get("clean_line_regexes", [])]
         lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
         lines = [line for line in lines if not any(ad.fullmatch(line) for ad in ads)]
-        clean_text = "\n\n".join(lines)
-
-        return clean_text if len(clean_text) >= 50 else None
+        return "\n\n".join(lines)
 
 
 class DualTrackExtractor:
@@ -211,8 +212,11 @@ class DualTrackExtractor:
         Extracts clean text using rule if available, else falls back to heuristic DOM analysis.
         """
         if url:
-            rule_text = self.rule_extractor.extract_content(html_content, url=url)
-            if rule_text and len(rule_text) >= 200:
+            # The last page may be just one sentence. Validate length after
+            # joining pages, and let the pipeline reject empty or blocked bodies
+            # instead of treating unrelated sidebar text as a replacement.
+            rule_text = self.rule_extractor.extract_page_content(html_content, url=url)
+            if rule_text is not None:
                 return rule_text
 
         # Fallback to heuristic extraction
