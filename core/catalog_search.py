@@ -69,7 +69,7 @@ async def _search_page(client, url, selector):
     return results
 
 
-async def _collect(jobs, limit, deadline, failures):
+async def collect_by_host(jobs, limit, deadline, failures):
     """Keep successful items in request order even when a slow peer times out."""
     if not jobs:
         return []
@@ -142,7 +142,7 @@ async def find_catalog_candidates(
 
         started = asyncio.get_running_loop().time()
         # Leave part of the time budget for resolving already collected links.
-        batches = await _collect(jobs, limit, started + budget * 0.75, failures)
+        batches = await collect_by_host(jobs, limit, started + budget * 0.75, failures)
         candidates = {}
         for batch in batches:
             seen = set()
@@ -163,7 +163,7 @@ async def find_catalog_candidates(
                     redirects.append(url)
         jobs = [(urlsplit(url).hostname, partial(resolver.resolve_single_url, url, client=client))
                 for url in redirects]
-        resolved = await _collect(jobs, limit, started + budget, failures)
+        resolved = await collect_by_host(jobs, limit, started + budget, failures)
         for raw, target in zip(redirects, resolved):
             target = _canonical(target)
             if target and not resolver.is_redirect_url(target):

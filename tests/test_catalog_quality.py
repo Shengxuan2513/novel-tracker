@@ -150,3 +150,85 @@ def test_duplicate_body_cannot_become_complete_on_retry(tmp_path, monkeypatch, c
     assert is_placeholder(data["chapters"][2]["paragraphs"][0])
     assert "未完整" in paths["json"]
     assert not (tmp_path / "《山道》.json").exists()
+
+
+def test_sample_receives_verified_catalog_author(engine):
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=[URL])
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META, catalog(1, 2)))
+    sample = AsyncMock(side_effect=[BODY + "初", BODY + "终"])
+    with patch("core.universal_engine.fetch_complete_chapter", sample):
+        selected = asyncio.run(engine.select_catalog("山道", "甲", AsyncMock()))
+    assert selected[2] == URL
+    assert [call.kwargs["expected_book"] for call in sample.await_args_list] == [META, META]
+
+
+def test_validation_deadline_keeps_verified_catalog_and_drains_slow_one(engine):
+    engine.timeout = 0.05
+    slow = "https://slow.test/catalog?private=1"
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=[slow, URL])
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    log = AsyncMock()
+    cancelled = []
+
+    async def discover(url):
+        if url == slow:
+            try:
+                await asyncio.sleep(60)
+            finally:
+                cancelled.append(url)
+        return META, catalog(1, 2)
+
+    engine.catalog_extractor.discover_catalog = discover
+    selected = asyncio.run(engine.select_catalog("山道", "甲", log))
+    assert selected[2] == URL
+    assert cancelled == [slow]
+    messages = "".join(call.args[0] for call in log.await_args_list)
+    assert "时间预算" in messages
+    assert "private" not in messages
+
+
+def test_catalog_verification_limits_parallelism_but_preserves_search_order(engine):
+    urls = [f"https://{site}.test/book/{n}" for n in (1, 2) for site in "abcdef"]
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=urls + urls)
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    active, visited, counts = set(), [], []
+
+    async def discover(url):
+        site = url.split("/")[2]
+        if site in active:
+            counts.append(-1)
+        active.add(site)
+        counts.append(len(active))
+        visited.append(url)
+        await asyncio.sleep(0.01 if url == urls[0] else 0)
+        active.discard(site)
+        return META, catalog(1, 2)
+
+    engine.catalog_extractor.discover_catalog = discover
+    selected = asyncio.run(engine.select_catalog("山道", "", AsyncMock()))
+    assert selected[2] == urls[0]
+    assert sorted(visited) == sorted(urls)
+    assert min(counts) == 1 and max(counts) == 3
+
+
+def test_anonymous_larger_source_cannot_displace_verified_author(engine):
+    candidates = {"a": (META, catalog(1, 3)), "b": ({"title": "山道"}, catalog(1, 2, 3, 4))}
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=list(candidates))
+    engine.catalog_extractor.discover_catalog = AsyncMock(side_effect=candidates.get)
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    assert asyncio.run(engine.select_catalog("山道", "", AsyncMock()))[2] == "a"
+
+
+def test_rejects_shortened_catalog_before_sampling_and_explains_rejections(engine):
+    engine.source_cache.set("山道", URL, 4, "第4章", author="甲")
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=["https://[", "other"])
+    engine.catalog_extractor.discover_catalog = AsyncMock(
+        side_effect=[(META, catalog(1, 2)), (dict(META, author="乙"), catalog(1, 2, 3, 4))])
+    engine.probe_catalog_usability = AsyncMock()
+    log = AsyncMock()
+    assert asyncio.run(engine.select_catalog("山道", "", log)) == ({}, [], "")
+    engine.probe_catalog_usability.assert_not_awaited()
+    messages = "".join(call.args[0] for call in log.await_args_list)
+    assert "短于历史目录" in messages
+    assert "书名或作者不符" in messages
+    assert "目录网址无效" in messages

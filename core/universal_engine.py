@@ -7,6 +7,8 @@ and EPUB/TXT/JSON formatting.
 """
 
 import asyncio
+from collections import Counter
+from functools import partial
 import inspect
 import os
 import re
@@ -15,7 +17,7 @@ import urllib.parse
 from typing import Dict, List, Optional, Tuple
 
 import httpx
-from core.catalog_search import find_catalog_candidates
+from core.catalog_search import collect_by_host, find_catalog_candidates
 
 from core.url_classifier import URLClassifier, InputType
 from core.heuristic_catalog import HeuristicCatalogExtractor
@@ -82,21 +84,24 @@ class UniversalNovelExtractor:
         self,
         novel_name: str,
         catalog_url: str,
-        chap_list: List[Tuple[int, str, str, float]]
+        chap_list: List[Tuple[int, str, str, float]],
+        author: str = ""
     ) -> bool:
         """Sample this catalog alone; fallback success must not qualify a broken source."""
         if not chap_list:
             return False
         positions = sorted({0, len(chap_list) // 2, len(chap_list) - 1})
+        gate = asyncio.Semaphore(self.concurrency)
         async with httpx.AsyncClient(
             headers=self.headers, timeout=self.timeout, follow_redirects=True
         ) as client:
             async def sample(position):
                 _, title, url, _ = chap_list[position]
                 try:
-                    body = await fetch_complete_chapter(
-                        client, url, title, self.extractor, min_chars=self.pipeline.min_char_length,
-                        expected_book={"title": novel_name})
+                    async with gate:
+                        body = await fetch_complete_chapter(
+                            client, url, title, self.extractor, min_chars=self.pipeline.min_char_length,
+                            expected_book={"title": novel_name, "author": author})
                     if not is_invalid_body(body) and visible_length(body) >= self.pipeline.min_char_length:
                         return re.sub(r"\s+", "", body)
                 except Exception:
@@ -112,19 +117,40 @@ class UniversalNovelExtractor:
         expected_author = author if known_author(author) else cached.get("author", "")
         cached_url = cached.get("catalog_url")
         checked = set()
+        failures = Counter()
 
         async def inspect(url):
-            checked.add(url)
-            try:
-                meta, rows = await self.catalog_extractor.discover_catalog(url)
-                if not rows or not matches_book(meta, name, expected_author):
-                    return None
-                if not await self.probe_catalog_usability(name, url, rows):
-                    return None
+            meta, rows = await self.catalog_extractor.discover_catalog(url)
+            if not rows:
+                failures["无有效目录"] += 1
+            elif not matches_book(meta, name, expected_author):
+                failures["书名或作者不符"] += 1
+            elif len(rows) < cached_size:
+                failures["短于历史目录"] += 1
+            elif not await self.probe_catalog_usability(name, url, rows, meta.get("author", "")):
+                failures["正文抽样未通过"] += 1
+            else:
                 return meta, rows, url
-            except Exception as error:
-                await log(f"跳过无法核实的目录（{type(error).__name__}）")
-                return None
+            return None
+
+        async def verify(candidates, budget):
+            jobs = []
+            for url in candidates:
+                if url in checked:
+                    continue
+                checked.add(url)
+                try:
+                    host = urllib.parse.urlsplit(url).hostname or "未知站点"
+                except ValueError:
+                    failures["目录网址无效"] += 1
+                    continue
+                jobs.append((host, partial(inspect, url)))
+            # Each catalog can sample three chapters. Share one time limit across
+            # hosts and preserve search order when equally good sources finish late.
+            limit = max(1, min(3, self.concurrency // 3))
+            deadline = asyncio.get_running_loop().time() + budget
+            items = await collect_by_host(jobs, limit, deadline, failures)
+            return [item for item in items if item]
 
         # Do not accept a shorter snapshot as a healthy refresh.
         cached_size = cached.get("total_chapters", 0)
@@ -134,23 +160,23 @@ class UniversalNovelExtractor:
             cached_size = 0
             cached_url = None
         if cached_url and cached.get("status") == "healthy":
-            hit = await inspect(cached_url)
-            if hit and len(hit[1]) >= cached_size and assess_catalog(hit[1]).continuous:
-                await log(f"已核对历史书源，共 {len(hit[1])} 章。")
-                return hit
+            hits = await verify([cached_url], 3 * self.timeout)
+            if hits and assess_catalog(hits[0][1]).continuous:
+                await log(f"已核对历史书源，共 {len(hits[0][1])} 章。")
+                return hits[0]
 
         await log(f"正在查找《{name}》的目录并核对书名、作者和正文。")
         urls = await self.find_authentic_catalog_candidates(name)
-        choices = []
-        for url in urls[:25]:
-            if url in checked:
-                continue
-            item = await inspect(url)
-            if item and len(item[1]) >= cached_size:
-                choices.append(item)
+        choices = await verify(urls[:25], 6 * self.timeout)
+        if failures:
+            await log("目录核对结果：" + "，".join(
+                f"{reason} × {count}" for reason, count in sorted(failures.items())))
         authors = {known_author(meta.get("author")) for meta, _, _ in choices}
         if len(authors - {""}) > 1:
             raise ValueError("发现多位作者的同名作品，请填写作者或指定目录网址。")
+        if authors - {""} and "" in authors:
+            choices = [item for item in choices if known_author(item[0].get("author"))]
+            await log("已排除无法核对作者的同名目录。")
         if not choices:
             await log("未找到身份和章节数量均可核实的目录，请核对书名、作者或指定目录网址。")
             return {}, [], ""
