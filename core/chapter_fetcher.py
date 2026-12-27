@@ -8,21 +8,52 @@ from core.exceptions import DataIncompleteError
 from core.heuristic_catalog import safe_decode_response
 from core.parser import extract_chapter_number
 from core.pipeline import RegexCleaningPipeline
-from core.content_fingerprint import ContentFingerprintValidator
+from core.text_quality import compact_text, visible_length
 
 
 def _identity(url):
     parsed = urllib.parse.urlsplit(url)
     path = re.sub(r"[_-]\d+(?=\.[^/.]+$)", "", parsed.path)
-    return parsed.hostname, path
+    # Keep the book/chapter query parameters. Page numbers alone can change.
+    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    return parsed.hostname, path, sorted((k, v) for k, v in query if k.lower() != "page")
 
 
 def _number(soup):
-    for node in soup.select("h1, h2, title"):
+    for node in soup.select("h1, h2") + soup.select("title"):
         title = node.get_text(" ", strip=True)
         if re.search(r"第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回节篇]|Chapter\s+\d+", title, re.I):
             return extract_chapter_number(title)[0]
     return None
+
+
+def _overlap(previous, following):
+    """Length of a substantial exact previous suffix repeated at the next page's start."""
+    # Compare only adjacent pages. A short phrase or refrain is not enough to trim.
+    minimum = 40
+    width = min(len(previous), len(following))
+    if width < minimum:
+        return 0
+    # KMP prefix lengths keep long, repetitive pages linear in size.
+    prefix = following[:width]
+    suffix = previous[-width:]
+    if prefix[:minimum] not in suffix:
+        return 0
+    lengths = [0] * width
+    matched = 0
+    for index in range(1, width):
+        while matched and prefix[matched] != prefix[index]:
+            matched = lengths[matched - 1]
+        if prefix[matched] == prefix[index]:
+            matched += 1
+        lengths[index] = matched
+    matched = 0
+    for char in suffix:
+        while matched and prefix[matched] != char:
+            matched = lengths[matched - 1]
+        if prefix[matched] == char:
+            matched += 1
+    return matched if visible_length(prefix[:matched]) >= minimum else 0
 
 
 async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, max_pages=9,
@@ -31,6 +62,7 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
     expected_number = extract_chapter_number(title)[0]
     visited, bodies, parts = set(), set(), []
     current, referer = url, url
+    previous = ""
     for page in range(max_pages):
         canonical = urllib.parse.urldefrag(current)[0]
         if canonical in visited:
@@ -43,6 +75,8 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
             response.raise_for_status()
             actual = str(response.url)
             html = safe_decode_response(response)
+        if page and urllib.parse.urlsplit(actual).hostname != urllib.parse.urlsplit(url).hostname:
+            raise DataIncompleteError(title, actual, 0, "分页重定向到了其他站点")
         soup = BeautifulSoup(html, "html.parser")
         number = _number(soup)
         if number is not None and expected_number > 0 and number != expected_number:
@@ -51,12 +85,18 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
         if page and number is None and _identity(actual) != _identity(url):
             raise DataIncompleteError(title, actual, 0, "无法确认分页属于当前章节")
         raw = extractor.extract_article_text(html, url=actual)
-        clean = RegexCleaningPipeline(min_char_length=1, validator=ContentFingerprintValidator(min_char_length=1)).clean_text(
+        clean = RegexCleaningPipeline(min_char_length=1).clean_text(
             raw, chapter_title=title, source_url=actual)
-        if clean in bodies:
-            raise DataIncompleteError(title, actual, len(clean), "分页正文重复")
-        bodies.add(clean)
-        parts.append(clean)
+        canonical_body = compact_text(clean)
+        if canonical_body in bodies:
+            raise DataIncompleteError(title, actual, visible_length(clean), "分页正文重复")
+        bodies.add(canonical_body)
+        text = clean.strip()
+        overlap = _overlap(previous, text)
+        if overlap == len(text):
+            raise DataIncompleteError(title, actual, visible_length(clean), "分页未提供新正文")
+        parts.append("    " + text[overlap:].lstrip())
+        previous = text
         next_link = next((anchor for anchor in soup.find_all("a", href=True)
                           if re.fullmatch(r"(?:下一页|下页)\s*[>»›→]*", anchor.get_text(strip=True))), None)
         if next_link is None:
@@ -67,6 +107,7 @@ async def fetch_complete_chapter(client, url, title, extractor, min_chars=200, m
     else:
         raise DataIncompleteError(title, current, 0, "达到分页上限，正文尚未完整")
     combined = "\n\n".join(parts)
-    if len(re.sub(r"\s", "", combined)) < min_chars:
-        raise DataIncompleteError(title, url, len(combined), "完整正文字数不足")
+    length = visible_length(combined)
+    if length < min_chars:
+        raise DataIncompleteError(title, url, length, "完整正文字数不足")
     return (combined, soup, actual) if return_page else combined

@@ -6,7 +6,7 @@ import re
 import tempfile
 from datetime import datetime
 from core.parser import extract_chapter_number
-from core.book_document import BAD_CONTENT
+from core.text_quality import is_invalid_body, visible_length
 
 
 def chapter_identity(title):
@@ -46,9 +46,9 @@ class ChapterStorage:
         content = data.get("content", "")
         if not isinstance(content, str) or not isinstance(data.get("title", ""), str):
             return False
-        if data.get("complete") is not True or len(re.sub(r"\s", "", content)) < min_chars:
+        if data.get("complete") is not True or visible_length(content) < min_chars:
             return False
-        if any(marker in content for marker in BAD_CONTENT):
+        if is_invalid_body(content):
             return False
         if title is not None and chapter_identity(data.get("title", "")) != chapter_identity(title):
             return False
@@ -85,7 +85,7 @@ class ChapterStorage:
         path = os.path.join(directory, f"{index:05d}.json")
         payload = {"index": index, "title": title.strip(), "content": content,
                    "url": url.strip(), "source_domain": source_domain.strip(),
-                   "complete": complete, "author": author, "char_count": len(content),
+                   "complete": complete, "author": author, "char_count": visible_length(content),
                    "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
         descriptor, temporary = tempfile.mkstemp(prefix=".chapter-", suffix=".tmp", dir=directory)
         try:

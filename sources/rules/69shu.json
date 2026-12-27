@@ -11,9 +11,8 @@
     "body_selector": "#txtcontent, .txtnav, .content",
     "remove_selectors": [".ad_content", ".bottom-link", "script", "style", ".hide720", ".show720"],
     "clean_regexes": [
-      "69书吧.*",
-      "请记住本书首发域名.*",
-      "最新网址.*"
+      "(?m)^[ \\t　]*69书吧[ \\t　]*$",
+      "(?m)(?:69书吧)?(?:请记住本书首发域名|最新网址)[：: \\t　]*(?:(?:https?://)?[a-z0-9.-]+(?:/[^\\s]*)?)?[ \\t　]*$"
     ]
   }
 }

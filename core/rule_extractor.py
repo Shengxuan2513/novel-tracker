@@ -51,14 +51,12 @@ class RuleBasedExtractor:
         if not url:
             return None
         parsed = urllib.parse.urlparse(url)
-        netloc = parsed.netloc.lower()
-        if ":" in netloc:
-            netloc = netloc.split(":")[0]
-
-        # Exact match or subdomain match
-        for d, rule in self.domain_map.items():
-            if netloc == d or netloc.endswith(f".{d}"):
-                return rule
+        host = (parsed.hostname or "").lower().rstrip(".")
+        # A mobile/site-specific rule takes precedence over its parent domain.
+        while host:
+            if host in self.domain_map:
+                return self.domain_map[host]
+            host = host.partition(".")[2]
         return None
 
     def extract_catalog(self, html: str, base_url: str) -> List[Tuple[int, str, str, float]]:
@@ -124,9 +122,13 @@ class RuleBasedExtractor:
         if not body:
             return None
 
-        # Convert <br> and <p> to newlines
-        for br in body.find_all(["br", "p"]):
-            br.replace_with("\n" + br.get_text() + "\n")
+        # Convert breaks before flattening paragraphs. Inline emphasis must
+        # remain attached to its sentence, including inside a paragraph.
+        for br in body.find_all("br"):
+            br.replace_with("\n")
+        for paragraph in body.find_all("p"):
+            paragraph.insert_before("\n")
+            paragraph.insert_after("\n")
 
         raw_text = body.get_text()
 
