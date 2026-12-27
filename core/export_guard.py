@@ -2,10 +2,9 @@
 import json
 from pathlib import Path
 import re
-from xml.etree import ElementTree
-from zipfile import ZipFile, BadZipFile
 
-from core._update_checks import EXTRA_HEADING, _require_text_epub
+from core._epub_guard import inspect_text_epub
+from core._update_checks import EXTRA_HEADING
 from core.book_document import HEADING, heading_indexes
 from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
@@ -33,30 +32,9 @@ def missing_format_warning(paths):
 
 
 def _epub_metadata(path):
-    _require_text_epub(path)
-    with ZipFile(path) as archive:
-        opf = ElementTree.fromstring(archive.read("OEBPS/content.opf"))
-        manifest = {item.attrib["id"]: item.attrib["href"]
-                    for item in opf.findall(".//{*}manifest/{*}item")}
-        plain_files = {"mimetype", "META-INF/container.xml", "OEBPS/content.opf",
-                       "OEBPS/nav.xhtml", "OEBPS/style.css", "OEBPS/toc.ncx"}
-        titles = []
-        for ref in opf.findall(".//{*}spine/{*}itemref"):
-            name = "OEBPS/" + manifest[ref.attrib["idref"]]
-            plain_files.add(name)
-            chapter = archive.read(name)
-            body = ElementTree.fromstring(chapter).find("{*}body")
-            # Our formatter creates a single h1 followed by plain paragraphs.
-            # Other structures can contain a preface, markup or linked resources.
-            if (body is None or len(body) == 0 or body.find("{*}h1") is not body[0]
-                    or (body.text or "").strip() or body.attrib
-                    or len(body.findall("{*}p")) != len(body) - 1
-                    or any(len(node) or node.attrib or (node.tail or "").strip() for node in body)):
-                raise ValueError("EPUB 含无法保留的版式或前言")
-            titles.append(body[0].text)
-        if any(name not in plain_files and not name.endswith("/") for name in archive.namelist()):
-            raise ValueError("EPUB 含附加资源")
-        return opf.findtext(".//{*}title"), opf.findtext(".//{*}creator"), len(titles), titles
+    opf, documents = inspect_text_epub(path, dedicated=True)
+    return (opf.findtext(".//{*}title"), opf.findtext(".//{*}creator"),
+            len(documents), list(documents.values()))
 
 
 def _txt_metadata(path, expected_titles):
@@ -124,7 +102,7 @@ def check_existing_exports(paths, title, author, count, chapter_titles=None):
                 or not all(isinstance(item, str) and item.strip() for item in old_titles)
             ):
                 raise ValueError("无法识别全部旧章节")
-        except (ValueError, KeyError, TypeError, AttributeError, BadZipFile, ElementTree.ParseError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
             raise ValueError(f"无法核实已有文件 {path.name} 的内容，请另选输出目录。") from error
         if not same_book:
             raise ValueError(f"已有文件 {path.name} 的书名或作者不匹配，请另选输出目录。")

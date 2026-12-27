@@ -2,10 +2,10 @@
 import math
 import os
 import re
-import zipfile
 from itertools import chain
 from pathlib import Path
 
+from core._epub_guard import inspect_text_epub
 from core.book_document import HEADING, parse_document, read_book, render_document
 from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
@@ -75,19 +75,11 @@ def _same_chapters(left, right):
 
 
 def _require_text_epub(path):
-    # The exporter rebuilds a text-only book. Replacing a richer edition would
-    # discard its artwork, footnotes or other resources, even if the text agrees.
-    media = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif", ".mp3", ".mp4")
-    markup = re.compile(rb"<(?:img|image|audio|video|svg|aside)\b|epub:type=[\"'](?:footnote|endnote|noteref)", re.I)
-    count = 0
-    with zipfile.ZipFile(path) as archive:
-        for item in archive.infolist():
-            name = item.filename.lower()
-            if re.fullmatch(r"oebps/chapter_[0-9]+\.xhtml", name):
-                count += 1
-            if name.endswith(media) or (name.endswith((".html", ".xhtml")) and markup.search(archive.read(item))):
-                raise ValueError("EPUB 含插图、脚注或媒体，纯文本重建会丢失内容。请先移开原版，原文件未修改。")
-    return count
+    _, documents = inspect_text_epub(path)
+    # Only our formatter guarantees a separate numbered file per chapter.
+    if all(re.fullmatch(r"oebps/chapter_[0-9]+\.xhtml", name, re.I) for name in documents):
+        return len(documents)
+    return 0
 
 
 def read_for_update(file_path):

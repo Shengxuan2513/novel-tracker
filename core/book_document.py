@@ -76,7 +76,10 @@ def read_book(file_path):
         parts = []
         for item_id, linear in book.spine:
             item = book.get_item_with_id(item_id)
-            if item is not None and linear != "no" and "nav" not in getattr(item, "properties", []):
+            # EbookLib may expose a navigation document through its type only.
+            # Neither the item's filename nor a <nav> inside a chapter is proof.
+            if (item is not None and linear != "no" and not isinstance(item, epub.EpubNav)
+                    and "nav" not in getattr(item, "properties", [])):
                 parts.append(BeautifulSoup(item.get_content(), "html.parser").get_text("\n"))
         creators = book.get_metadata("DC", "creator")
         author = creators[0][0] if creators else "未知"
