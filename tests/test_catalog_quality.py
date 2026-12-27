@@ -300,6 +300,21 @@ def test_refresh_only_replaces_verified_chapters_in_the_requested_range(engine):
         fetch.assert_awaited_once()
 
 
+@pytest.mark.parametrize("last", [3, 4])
+def test_missing_body_records_catalog_position_without_mutating_source_metadata(engine, last):
+    metadata = dict(META)
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(metadata, catalog(1, 2, last)))
+    engine.fetch_single_chapter = AsyncMock(side_effect=lambda _, i, title, *args, **kw: (
+        i, title, "【暂缺】" if i == 3 else BODY + title))
+    paths = asyncio.run(engine.extract(URL, formats=["json"]))
+    book = json.loads(Path(paths["json"]).read_text(encoding="utf8"))
+    assert book["complete"] is False
+    assert "1 章暂缺" in book["stop_reason"] and "目录位置 3" in book["stop_reason"]
+    assert ("缺号" in book["stop_reason"]) == (last == 4)
+    assert metadata == META
+
+
 def test_slow_cache_read_allows_cancellation_before_download(engine):
     engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
     engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(*range(1, 100))))

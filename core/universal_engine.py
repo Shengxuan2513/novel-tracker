@@ -424,6 +424,9 @@ class UniversalNovelExtractor:
         if author and known_author(book_meta.get("author")) != known_author(author):
             raise ValueError("无法核对指定作者，未写入文件。")
 
+        # Per-run status must not leak into metadata reused by a source.
+        book_meta = dict(book_meta)
+
         # Fetch chapters with ChapterStorage incremental caching
         if chap_list:
             novel_name_for_tasks = book_meta.get("title") or input_target
@@ -522,7 +525,14 @@ class UniversalNovelExtractor:
         if partial:
             suffix += "（未完整）"
             book_meta["complete"] = False
-            reason = book_meta.get("stop_reason") or f"仍有 {len(failed)} 章暂缺"
+            reason = book_meta.get("stop_reason") or ""
+            if failed:
+                positions = "、".join(str(idx) for _, idx, _ in failed[:10])
+                if len(failed) > 10:
+                    positions += " 等"
+                missing = f"仍有 {len(failed)} 章暂缺（目录位置 {positions}）"
+                reason = f"{reason}。{missing}" if reason else missing
+                book_meta["stop_reason"] = reason
             await _log(f"⚠️ 部分完成：{reason}，未覆盖已有完整版本。")
         if len(failed) == len(chapters_data):
             await _log("❌ 未取得有效正文，已有文件未修改。")

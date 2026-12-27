@@ -6,7 +6,7 @@
 python cli.py extract "书名" --author "作者名" --start 12 --limit 2 -f json,txt
 ```
 
-检查 TXT 中的开头、段落衔接和章末，再对照 JSON 的 `source_url`、`complete`、`stop_reason` 与 `chapters`。目录位置可能包括序章，和章号会有偏差。JSON 的来源是选定的入口，个别章可能由备用来源补齐。成功保存的章节缓存另有实际来源网址。
+检查 TXT 中的开头、段落衔接和章末，再对照 JSON 的 `source_url`、`complete`、`stop_reason` 与 `chapters`。正文暂缺时，日志和 JSON 的 `stop_reason` 会列出前 10 个暂缺位置。目录位置可能包括序章，和章号会有偏差。JSON 的来源是选定的入口，个别章可能由备用来源补齐。成功保存的章节缓存另有实际来源网址。
 
 ## 书架与提取的区别
 
