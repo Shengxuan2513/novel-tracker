@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>NovelTracker · 本地书库</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a href="#extract" class="brand" aria-label="NovelTracker 首页">
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="9" fill="currentColor"/>
+        <path d="M6 8c3-1 7 0 10 2 3-2 7-3 10-2v15c-4-1-7 0-10 2-3-2-6-3-10-2zM16 10v15" stroke="var(--bg)" stroke-width="2" stroke-linejoin="round"/>
+      </svg>
+      NovelTracker
+    </a>
+    <nav aria-label="主导航">
+      <a href="#extract">提取</a><a href="#bookshelf">追更书架</a><a href="#files">下载文件</a>
+      <a href="#legado">手机阅读</a><a href="#relay">浏览器接力</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <section id="tab-extract">
+    <div class="heading"><h1>提取小说</h1><a href="#files">查看下载文件 →</a></div>
+    <form id="extract-form" class="card">
+      <div class="row fields">
+        <label class="grow">书名或网址
+          <input id="extract-target" required maxlength="2048" placeholder="输入书名，或粘贴详情页、目录页、章节页网址">
+        </label>
+        <label>作者 <small>选填</small>
+          <input id="extract-author" maxlength="100" placeholder="区分同名作品">
+        </label>
+      </div>
+      <div class="row fields">
+        <label>起始序号<input type="number" id="extract-start" min="1" required value="1"></label>
+        <label>最多提取<input type="number" id="extract-limit" min="1" placeholder="不限章数"></label>
+        <fieldset class="grow">
+          <legend>导出格式</legend>
+          <div class="formats">
+            <label><input type="checkbox" id="fmt-epub" checked> EPUB</label>
+            <label><input type="checkbox" id="fmt-txt" checked> TXT</label>
+            <label><input type="checkbox" id="fmt-json"> JSON</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="row submit">
+        <p class="muted">起始序号从目录第 1 项算起。范围提取和未完整结果会另存。</p>
+        <button id="btn-start-extract" class="primary">开始提取</button>
+      </div>
+    </form>
+    <div class="card">
+      <div class="row between">
+        <h2>任务日志 <span id="job-status" class="badge" role="status">待开始</span></h2>
+        <button type="button" class="link" id="clear-log">清空日志</button>
+      </div>
+      <pre id="log-box" tabindex="0" aria-label="提取日志">开始提取后，可在这里查看进度和异常章节。</pre>
+    </div>
+  </section>
+  <section id="tab-bookshelf" hidden>
+    <div class="heading"><h1>追更书架</h1><button id="check-books">检查更新</button></div>
+    <form id="follow-form" class="card row">
+      <input aria-label="要关注的书名" class="grow" id="follow-name" maxlength="200" required placeholder="输入要追更的书名">
+      <button class="primary">添加追更</button>
+    </form>
+    <div id="bookshelf-list" class="grid" aria-live="polite"></div>
+  </section>
+  <section id="tab-files" hidden>
+    <div class="heading"><h1>下载文件</h1><button id="reload-files">刷新列表</button></div>
+    <div class="card">
+      <div class="row">
+        <input id="file-search" type="search" class="grow" aria-label="按文件名查找" placeholder="查找书名或文件名">
+        <select id="file-type" aria-label="按格式筛选">
+          <option value="">全部格式</option><option>EPUB</option><option>TXT</option><option>JSON</option>
+        </select>
+      </div>
+      <p class="muted" id="file-count" role="status"></p>
+      <div class="table-wrap">
+        <table><thead><tr><th>文件名</th><th>格式</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead>
+          <tbody id="files-table-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+  <section id="tab-legado" hidden>
+    <div class="heading"><h1>手机阅读</h1></div>
+    <div class="card guide">
+      <h2>连接「阅读 3.0」</h2>
+      <p id="lan-hint">手机和电脑需在同一局域网。电脑书库更新后，请在手机上刷新并重新获取文件。</p>
+      <div id="mobile-links"></div>
+    </div>
+    <div class="card guide">
+      <h2>Android 客户端</h2>
+      <p>下载前请核实来源和设备兼容性。本机未放置普通版安装包时，普通版链接会跳转至第三方 GitHub Release。</p>
+      <div class="row"><a href="/legado.apk">普通版 APK</a><a id="fixed-apk" href="/legado-fixed.apk" hidden>本机修复版 APK</a></div>
+    </div>
+  </section>
+  <section id="tab-relay" hidden>
+    <div class="heading"><h1>浏览器接力</h1></div>
+    <div class="card guide">
+      <h2>将已打开的章节发送到本机</h2>
+      <ol>
+        <li>在电脑的另一个终端运行 <code>python cli.py relay</code>，默认端口为 8765。</li>
+        <li>在 Chrome 或 Edge 的用户脚本管理器中安装 <a href="/scripts/novel_relay.user.js">接力脚本</a>。</li>
+        <li>打开你有权使用的正文页面，核对书名、章名和内容后手动发送。</li>
+      </ol>
+      <p>接力文件单独保存，避免与本地全本混在一起。</p>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

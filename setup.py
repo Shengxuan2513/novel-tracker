@@ -1,5 +1,15 @@
 from setuptools import setup, find_packages
 from pathlib import Path
+from setuptools.command.build_py import build_py
+
+
+class BuildDashboard(build_py):
+    """Bundle the same userscript that source checkouts serve from scripts/."""
+
+    def run(self):
+        super().run()
+        self.copy_file("scripts/novel_relay.user.js", str(Path(self.build_lib) / "core" / "dashboard"))
+
 
 with (Path(__file__).parent / "README.md").open("r", encoding="utf-8") as fh:
     long_description = fh.read()
@@ -14,7 +24,8 @@ setup(
     url="https://github.com/Shengxuan2513/novel-tracker",
     packages=find_packages(exclude=["tests", "tests.*"]),
     py_modules=["cli"],
-    package_data={"sources": ["rules/*.json"]},
+    package_data={"sources": ["rules/*.json"], "core": ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js"]},
+    cmdclass={"build_py": BuildDashboard},
     classifiers=[
         "Programming Language :: Python :: 3",
         "Programming Language :: Python :: 3.8",
