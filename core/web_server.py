@@ -19,6 +19,7 @@ from core.parser import SPECIAL_CHAPTERS
 from core.catalog_quality import known_author, matches_book
 from core.library_files import iter_library_files, is_library_file
 from sources.manager import SourceManager
+from sources.matching import AmbiguousBook, progress_candidate
 from core.notifier import Notifier
 from core.universal_engine import UniversalNovelExtractor
 from core.source_cache import SourceCache
@@ -86,7 +87,7 @@ class WebApp:
         return web.json_response({"books": formatted_books})
 
     async def _available_chapter(self, name, author):
-        cached = self.source_cache.get(name) or {}
+        cached = self.source_cache.get(name, author=author) or {}
         if cached.get("catalog_url"):
             try:
                 meta, rows = await self.catalog_extractor.discover_catalog(cached["catalog_url"])
@@ -102,12 +103,11 @@ class WebApp:
                     "catalog_url": cached["catalog_url"], "url": url,
                 }
 
-        best, _ = await self.sources_manager.search_novel(name)
-        if not best or best.latest_chapter_num in SPECIAL_CHAPTERS.values():
+        best, results = await self.sources_manager.search_novel(name)
+        best = progress_candidate(name, author, best, results)
+        if not best:
             return "未知", {}
         found = getattr(best, "author", "")
-        if known_author(author) and known_author(found) and known_author(author) != known_author(found):
-            return "未知", {}
         return found or "未知", {
             "crawlable_chapter": best.latest_chapter_title,
             "crawlable_chapter_num": best.latest_chapter_num,
@@ -116,8 +116,11 @@ class WebApp:
 
     async def _book_progress(self, name, author=""):
         (found, progress), official = await asyncio.gather(
-            self._available_chapter(name, author), self.official_prober.probe(name))
-        if official.get("official_chapter") not in ("", None, "暂无官方数据"):
+            self._available_chapter(name, author), self.official_prober.probe(name, author=author))
+        expected = known_author(author) or known_author(found)
+        official_author = known_author(official.get("official_author"))
+        if (official.get("official_chapter") not in ("", None, "暂无官方数据")
+                and (expected == official_author or (not expected and not progress))):
             progress.update(
                 official_chapter=official["official_chapter"],
                 official_chapter_num=official.get("official_num", 0.0),
@@ -125,14 +128,26 @@ class WebApp:
                 official_url=official.get("official_url", ""),
                 official_time=official.get("official_time", ""),
             )
+            if official_author and not progress.get("crawlable_chapter"):
+                found = official["official_author"]
         return found, progress
 
     async def handle_add_bookshelf(self, request: web.Request) -> web.Response:
-        name = self._book_name(await self._json_object(request))
-        author, progress = await self._book_progress(name)
+        data = await self._json_object(request)
+        name = self._book_name(data)
+        author = data.get("author", "")
+        if not isinstance(author, str) or len(author) > 100 or (author.strip() and not known_author(author)):
+            raise web.HTTPBadRequest(text="请提供可核实的作者名（最多 100 个字符）。")
+        previous = self.tracker.get_book(name) or {}
+        current = known_author(previous.get("author"))
+        if current and known_author(author) and current != known_author(author):
+            raise BookAuthorConflict("书架中已有不同作者的同名书，原记录未修改。")
+        author, progress = await self._book_progress(name, author.strip() or previous.get("author", ""))
         if not progress.get("crawlable_chapter") and not progress.get("official_chapter"):
+            if current:
+                raise BookAuthorConflict("未找到可核实书架作者的章节信息，原记录未修改。")
             return web.json_response(
-                {"status": "error", "message": "未找到该书的章节信息，请核对书名后重试。"}, status=422)
+                {"status": "error", "message": "未找到该书的章节信息，请核对书名和作者后重试。"}, status=422)
         self.tracker.add_book(
             book_name=name, author=author, latest_chapter_url=progress.pop("url", ""), **progress)
         return web.json_response({"status": "success"})
@@ -461,7 +476,7 @@ class WebApp:
         async def record_errors(request, handler):
             try:
                 return await handler(request)
-            except (InvalidRecordFile, BookAuthorConflict) as error:
+            except (InvalidRecordFile, BookAuthorConflict, AmbiguousBook) as error:
                 return web.json_response({"status": "error", "message": str(error)}, status=409)
 
         app = web.Application(middlewares=[record_errors])

@@ -11,6 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .base import BaseSource, NovelSearchResult
+from .matching import mentions_book, snippet_author
 from core.parser import extract_chapter_number
 
 
@@ -48,12 +49,9 @@ class SogouSearchSource(BaseSource):
                     if page_url.startswith("/"):
                         page_url = f"https://www.sogou.com{page_url}"
 
-                    clean_book = re.sub(r'[\(（《》）\s]', '', novel_name)
-                    clean_title = re.sub(r'[\(（《》）\s]', '', title_text)
-                    if clean_book not in clean_title:
-                        continue
-
                     body_text = item.get_text(" ", strip=True)
+                    if not mentions_book(novel_name, title_text, body_text):
+                        continue
 
                     matches = re.findall(
                         r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节][^\s,，。；\n\r<]{0,30})',
@@ -77,8 +75,7 @@ class SogouSearchSource(BaseSource):
                             best_ch_title = ch_clean
 
                     if best_ch_title:
-                        author_match = re.search(r'作者[:：\s]*([^\s,，。；|_\-—]{1,10})', body_text)
-                        author = author_match.group(1).strip() if author_match else "未知"
+                        author = snippet_author(body_text)
 
                         time_match = re.search(r'(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d+\s*(?:小时|分钟|天)前)', body_text)
                         update_time = time_match.group(1).strip() if time_match else "近期"

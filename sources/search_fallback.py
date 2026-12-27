@@ -11,6 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .base import BaseSource, NovelSearchResult
+from .matching import mentions_book, snippet_author
 from core.parser import extract_chapter_number
 
 
@@ -50,8 +51,7 @@ class SearchEngineSource(BaseSource):
                     snippet_text = caption_p.get_text(" ", strip=True) if caption_p else ""
                     combined_text = f"{title_text} {snippet_text}"
 
-                    # Only process if it mentions the novel name
-                    if novel_name not in combined_text:
+                    if not mentions_book(novel_name, title_text, snippet_text):
                         continue
 
                     # Look for chapter patterns in title and snippet
@@ -74,8 +74,7 @@ class SearchEngineSource(BaseSource):
                         latest_chapter = re.sub(r'[_|\-—].*$', '', latest_chapter).strip()
 
                         # Extract possible author
-                        author_match = re.search(r'作者[:：\s]*([^\s,，。；|_\-—]{1,10})', combined_text)
-                        author = author_match.group(1).strip() if author_match else "未知"
+                        author = snippet_author(combined_text)
 
                         # Extract possible time
                         time_match = re.search(r'(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d+\s*(?:小时|分钟|天)前)', combined_text)

@@ -130,6 +130,8 @@ code { padding: 2px 6px; background: var(--bg); border-radius: 3px }
   h1 { font-size: 24px }
   .card { padding: 18px }
   .row, .fields { gap: 12px }
+  #follow-form { flex-wrap: wrap }
+  #follow-name { flex-basis: 100% }
   .fields { flex-wrap: wrap }
   .fields .grow, .fields:first-child > label:not(.grow) { flex-basis: 100% }
   .fields > label:not(.grow) { width: calc(50% - 6px) }

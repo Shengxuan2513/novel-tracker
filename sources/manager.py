@@ -4,6 +4,7 @@ Source manager that coordinates multi-source concurrent novel searches.
 
 import asyncio
 from typing import List, Tuple, Optional
+from core.catalog_quality import identity, known_author
 from .base import BaseSource, NovelSearchResult
 from .baidu_source import BaiduSearchSource
 from .sogou_source import SogouSearchSource
@@ -49,11 +50,13 @@ class SourceManager:
         if not all_results:
             return None, []
 
-        # Deduplicate results by (source_name, latest_chapter_title)
+        # Two books can have the same chapter heading on the same site.
         seen = set()
         deduped_results: List[NovelSearchResult] = []
         for item in all_results:
-            key = (item.source_name, item.latest_chapter_title)
+            if identity(item.book_name) != identity(name):
+                continue
+            key = (item.source_name, known_author(item.author), item.latest_chapter_title)
             if key not in seen and item.latest_chapter_title:
                 seen.add(key)
                 deduped_results.append(item)

@@ -192,10 +192,15 @@ async function loadBookshelf() {
 byId('follow-form').onsubmit = event => {
     event.preventDefault();
     const input = byId('follow-name');
+    const authorInput = byId('follow-author');
     run(event.currentTarget.querySelector('button'), async () => {
         const name = input.value.trim();
-        await request('/api/bookshelf/add', {name});
-        if (input.value.trim() === name) input.value = '';
+        const author = authorInput.value.trim();
+        await request('/api/bookshelf/add', {name, author});
+        if (input.value.trim() === name && authorInput.value.trim() === author) {
+            input.value = '';
+            authorInput.value = '';
+        }
         await loadBookshelf();
         showToast('已加入追更书架。');
     });

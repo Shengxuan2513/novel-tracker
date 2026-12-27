@@ -11,6 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .base import BaseSource, NovelSearchResult
+from .matching import mentions_book, snippet_author
 from core.parser import extract_chapter_number
 
 
@@ -45,12 +46,10 @@ class BaiduSearchSource(BaseSource):
                     title_text = h3.get_text(strip=True)
                     a_tag = h3.find("a")
                     page_url = a_tag.get("href", "") if a_tag else ""
-                    clean_book = re.sub(r'[\(（《》）\s]', '', novel_name)
-                    clean_title = re.sub(r'[\(（《》）\s]', '', title_text)
-                    if clean_book not in clean_title:
+                    body_text = item.get_text(" ", strip=True)
+                    if not mentions_book(novel_name, title_text, body_text):
                         continue
 
-                    body_text = item.get_text(" ", strip=True)
                     # Search for chapter regex
                     matches = re.findall(
                         r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节][^\s,，。；\n\r<]{0,30})',
@@ -80,8 +79,7 @@ class BaiduSearchSource(BaseSource):
 
                     if best_ch_title:
                         # Try to find author
-                        author_match = re.search(r'作者[:：\s]*([^\s,，。；|_\-—]{1,10})', body_text)
-                        author = author_match.group(1).strip() if author_match else "未知"
+                        author = snippet_author(body_text)
 
                         # Extract time
                         time_match = re.search(r'(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d+\s*(?:小时|分钟|天)前)', body_text)

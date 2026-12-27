@@ -18,12 +18,13 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
         pass
 
 from sources import SourceManager
+from sources.matching import AmbiguousBook, progress_candidate
 from core.tracker import NovelTracker
 from core.notifier import Notifier
 from core.downloader import NovelDownloader
 from core.universal_engine import UniversalNovelExtractor
 from core.paths import downloads_dir
-from core.catalog_quality import known_author, matches_book
+from core.catalog_quality import known_author
 from core.service_process import find_pid_by_port, stop_service
 
 
@@ -51,6 +52,13 @@ async def cmd_search(novel_name: str):
         return
 
     print(f"✅ 检索完成 (耗时 {elapsed:.2f} 秒，共获取 {len(all_results)} 条来源数据)\n")
+    try:
+        best_result = progress_candidate(novel_name, "", best_result, all_results) or best_result
+    except AmbiguousBook:
+        print("检索到不同作者的同名书，关注时请使用 --author 指定作者。")
+        for row in all_results:
+            print(f"  {row.author} · {row.latest_chapter_title} · {row.source_name}")
+        return
     
     print("┌" + "─" * 68 + "┐")
     print(f"│ 🏆 【全网最新章节推荐】")
@@ -81,12 +89,12 @@ async def cmd_follow(novel_name: str, author: str = ""):
     print(f"\n➕ 正在检索并关注小说：《{novel_name}》...")
     manager = SourceManager()
     best, all_res = await manager.search_novel(novel_name)
-    if author:
-        candidates = [result for result in all_res if matches_book(
-            {"title": result.book_name, "author": result.author}, novel_name, author)]
-        best = max(candidates, key=lambda result: result.latest_chapter_num, default=None)
-    
     tracker = NovelTracker()
+    previous = tracker.get_book(novel_name) or {}
+    try:
+        best = progress_candidate(novel_name, author or previous.get("author"), best, all_res)
+    except AmbiguousBook as error:
+        raise ValueError(f"{error} 可使用 --author 作者名。") from error
     if best:
         tracker.add_book(
             book_name=novel_name,
@@ -171,13 +179,10 @@ async def cmd_check(auto_update=False, library_dir=None):
                 if updates:
                     print("  未找到专用 TXT 或 EPUB，本轮仅检查更新。")
                     skipped += 1
-                best, _ = await manager.search_novel(name)
+                best, results = await manager.search_novel(name)
+                best = progress_candidate(name, book.get("author"), best, results)
                 if not best:
-                    raise ValueError("本次未检索到数据。")
-                expected = known_author(book.get("author"))
-                found = known_author(best.author)
-                if expected and found and expected != found:
-                    raise ValueError("搜索结果作者与书架不符，已跳过。")
+                    raise ValueError("未找到书名、作者和章号可核实的搜索结果。")
                 progress = dict(new_chapter_title=best.latest_chapter_title,
                                 new_chapter_num=best.latest_chapter_num,
                                 new_chapter_url=best.latest_chapter_url,
