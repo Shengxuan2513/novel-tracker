@@ -30,6 +30,9 @@ from core.chapter_fetcher import fetch_complete_chapter
 from core.safe_publish import capture_states, publish_outputs
 from pathlib import Path
 from core.paths import downloads_dir
+from core.export_guard import check_existing_exports
+from core.catalog_quality import assess_catalog, catalog_rank, known_author, matches_book
+from core.text_quality import is_invalid_body, visible_length
 
 
 class UniversalNovelExtractor:
@@ -179,49 +182,78 @@ class UniversalNovelExtractor:
         catalog_url: str,
         chap_list: List[Tuple[int, str, str, float]]
     ) -> bool:
-        """
-        Deep-water pre-fetch usability probe.
-        Samples chapters in the 75%, 85%, and 95% deep VIP zone to verify
-        that the catalog is a genuine readable source rather than a VIP paywalled/truncated source.
-        """
-        if not chap_list or len(chap_list) < 3:
+        """Sample this catalog alone; fallback success must not qualify a broken source."""
+        if not chap_list:
             return False
+        positions = sorted({0, len(chap_list) // 2, len(chap_list) - 1})
+        async with httpx.AsyncClient(
+            headers=self.headers, timeout=self.timeout, follow_redirects=True
+        ) as client:
+            async def sample(position):
+                _, title, url, _ = chap_list[position]
+                try:
+                    body = await fetch_complete_chapter(
+                        client, url, title, self.extractor, min_chars=self.pipeline.min_char_length)
+                    if not is_invalid_body(body) and visible_length(body) >= self.pipeline.min_char_length:
+                        return re.sub(r"\s+", "", body)
+                except Exception:
+                    return None
 
-        # Target deep-water chapters where VIP locks usually happen
-        if len(chap_list) >= 10:
-            sample_indices = [
-                int(len(chap_list) * 0.75),
-                int(len(chap_list) * 0.85),
-                int(len(chap_list) * 0.95)
-            ]
-        else:
-            sample_indices = [0, len(chap_list) // 2, len(chap_list) - 1]
+            samples = await asyncio.gather(*(sample(i) for i in positions))
+        valid = {body for body in samples if body}
+        return len(valid) >= min(2, len(positions))
 
-        sample_indices = sorted(list(set(sample_indices)))
-        sample_chaps = [chap_list[i] for i in sample_indices if i < len(chap_list)]
+    async def select_catalog(self, name, author, log):
+        """Verify metadata before fetching bodies. Keep ambiguous names out of the cache."""
+        cached = self.source_cache.get(name) or {}
+        expected_author = author if known_author(author) else cached.get("author", "")
+        cached_url = cached.get("catalog_url")
+        checked = set()
 
-        valid_count = 0
-        semaphore = asyncio.Semaphore(3)
-        for idx, title, url, _ in sample_chaps:
+        async def inspect(url):
+            checked.add(url)
             try:
-                _, _, content = await self.fetch_single_chapter(
-                    novel_name=novel_name,
-                    chap_index=idx,
-                    chap_title=title,
-                    chap_url=url,
-                    semaphore=semaphore,
-                    log_callback=None,
-                    persist=False
-                )
-                if content and len(content) >= 350:
-                    # Check for paywall keywords
-                    if not any(k in content for k in ("VIP", "开通会员", "请购买后阅读", "防爬拦截", "暂缺")):
-                        valid_count += 1
-            except Exception:
-                pass
+                meta, rows = await self.catalog_extractor.discover_catalog(url)
+                if not rows or not matches_book(meta, name, expected_author):
+                    return None
+                if not await self.probe_catalog_usability(name, url, rows):
+                    return None
+                return meta, rows, url
+            except Exception as error:
+                await log(f"跳过无法核实的目录（{type(error).__name__}）")
+                return None
 
-        # At least 2 out of 3 deep-water chapters must pass
-        return valid_count >= max(1, len(sample_chaps) - 1)
+        # Do not accept a shorter snapshot as a healthy refresh.
+        cached_size = cached.get("total_chapters", 0)
+        if type(cached_size) is not int or cached_size < 0:
+            cached_size = 0
+        if known_author(author) and known_author(cached.get("author")) != known_author(author):
+            cached_size = 0
+            cached_url = None
+        if cached_url and cached.get("status") == "healthy":
+            hit = await inspect(cached_url)
+            if hit and len(hit[1]) >= cached_size and assess_catalog(hit[1]).continuous:
+                await log(f"已核对历史书源，共 {len(hit[1])} 章。")
+                return hit
+
+        await log(f"正在查找《{name}》的目录并核对书名、作者和正文。")
+        urls = await self.find_authentic_catalog_candidates(name)
+        choices = []
+        for url in urls[:25]:
+            if url in checked:
+                continue
+            item = await inspect(url)
+            if item and len(item[1]) >= cached_size:
+                choices.append(item)
+        authors = {known_author(meta.get("author")) for meta, _, _ in choices}
+        if len(authors - {""}) > 1:
+            raise ValueError("发现多位作者的同名作品，请填写作者或指定目录网址。")
+        if not choices:
+            await log("未找到身份和章节数量均可核实的目录，请核对书名、作者或指定目录网址。")
+            return {}, [], ""
+        best = max(choices, key=lambda item: catalog_rank(item[0], item[1]))
+        await log(f"可用目录 {len(choices)} 个，已选 {len(best[1])} 章的目录。")
+        return best
 
     async def fetch_single_chapter(
         self, novel_name, chap_index, chap_title, chap_url, semaphore,
@@ -282,7 +314,8 @@ class UniversalNovelExtractor:
         chapters_data: List[Tuple[int, str, str]],
         semaphore: asyncio.Semaphore,
         log_callback: Optional[callable] = None,
-        book_author: str = ""
+        book_author: str = "",
+        chapter_urls=None
     ) -> Tuple[List[Tuple[int, str, str]], float]:
         """
         Audits chapters_data for missing/incomplete chapters and triggers targeted cross-source fallback healing.
@@ -292,7 +325,7 @@ class UniversalNovelExtractor:
 
         failed_items = []
         for i, (idx, title, content) in enumerate(chapters_data):
-            if not content or len(content) < 150 or "暂缺" in content or "抓取异常" in content:
+            if is_invalid_body(content):
                 failed_items.append((i, idx, title))
 
         defect_rate = len(failed_items) / len(chapters_data)
@@ -303,16 +336,18 @@ class UniversalNovelExtractor:
             await log_callback(f"\n🩺 [差额审计] 发现 {len(failed_items)} 章正文缺失 (缺失率 {defect_rate*100:.1f}%)，启动第二轮镜像差额定向自愈...")
 
         async def _heal_one(arr_idx: int, c_idx: int, c_title: str):
-            cached = self.storage.get_chapter(novel_name, c_idx, book_author) or {}
+            url = (chapter_urls or {}).get(c_idx)
+            if not url:
+                return
             _, _, content = await self.fetch_single_chapter(
-                novel_name, c_idx, c_title, cached.get("url", ""), semaphore, persist=True, book_author=book_author)
-            if "暂缺" not in content and "抓取异常" not in content:
+                novel_name, c_idx, c_title, url, semaphore, persist=True, book_author=book_author)
+            if not is_invalid_body(content):
                 chapters_data[arr_idx] = (c_idx, c_title, content)
 
         heal_tasks = [_heal_one(arr_idx, c_idx, c_title) for arr_idx, c_idx, c_title in failed_items]
         await asyncio.gather(*heal_tasks, return_exceptions=True)
 
-        remaining_failed = sum(1 for _, _, content in chapters_data if not content or len(content) < 150 or "暂缺" in content)
+        remaining_failed = sum(1 for _, _, content in chapters_data if is_invalid_body(content))
         final_defect_rate = remaining_failed / len(chapters_data)
         if log_callback:
             recovered = len(failed_items) - remaining_failed
@@ -327,11 +362,18 @@ class UniversalNovelExtractor:
         start_chapter: int = 1,
         limit_chapters: Optional[int] = None,
         custom_output_dir: Optional[str] = None,
-        log_callback: Optional[callable] = None
+        log_callback: Optional[callable] = None,
+        author: str = ""
     ) -> Dict[str, str]:
         """
         Main entry point for universal novel extraction with incremental caching and multi-source stitching.
         """
+        if not isinstance(input_target, str) or not input_target.strip():
+            raise ValueError("请输入书名或网址。")
+        if not isinstance(author, str) or len(author) > 100:
+            raise ValueError("作者应为不超过 100 字的文本。")
+        author = author.strip() if known_author(author) else ""
+        input_target = input_target.strip()
         if formats is None:
             formats = ["epub", "txt"]
         if not isinstance(formats, list) or not formats or any(fmt not in ("txt", "epub", "json", "all") for fmt in formats):
@@ -374,65 +416,9 @@ class UniversalNovelExtractor:
         # Case 1: Pure Book Name -> Multi-engine Candidate Discovery
         if input_type == InputType.BOOK_NAME:
             book_name = meta_info.get("book_name", input_target)
-            
-            # Step 1: Check SourceCache (Persistent Memory)
-            cached = self.source_cache.get(book_name)
-            if cached and cached.get("catalog_url") and cached.get("status") != "unhealthy":
-                cached_url = cached["catalog_url"]
-                cached_total = cached.get("total_chapters", 0)
-                await _log(f"⚡ [Cache 命中] 正在直连已知优质书源: {cached_url} (记忆库: {cached_total} 章)...")
-                try:
-                    meta_cand, chaps_cand = await self.catalog_extractor.discover_catalog(cached_url)
-                    if chaps_cand and len(chaps_cand) >= max(5, int(cached_total * 0.7)):
-                        is_healthy = await self.probe_catalog_usability(book_name, cached_url, chaps_cand)
-                        if is_healthy:
-                            await _log(f"  ✅ [书源探活成功] 直连锁定最新 {len(chaps_cand)} 章目录 (跳过盲搜耗时)")
-                            book_meta = meta_cand
-                            if not book_meta.get("title") or book_meta["title"] == "未知小说":
-                                book_meta["title"] = book_name
-                            chap_list = chaps_cand
-                            source_url = cached_url
-                except Exception as e:
-                    await _log(f"  ⚠️ [Cache 失效] 已知书源访问异常 ({e})，自动触发全网重新检索与自愈...")
-
-            # Step 2: If no cache or cache failed, probe all candidates
+            book_meta, chap_list, source_url = await self.select_catalog(book_name, author, _log)
             if not chap_list:
-                await _log(f"🔎 [Search] 正在全网检索《{book_name}》的可用目录...")
-                candidates = await self.find_authentic_catalog_candidates(book_name)
-                await _log(f"📋 发现 {len(candidates)} 个解密后的有效书源候选，正在逐一进行真目录与深水区探活校验...")
-
-                best_meta = None
-                best_chaps = []
-                best_url = ""
-
-                for idx, cand_url in enumerate(candidates[:25], 1):
-                    try:
-                        meta_cand, chaps_cand = await self.catalog_extractor.discover_catalog(cand_url)
-                        if chaps_cand and len(chaps_cand) >= 5:
-                            # Deep-water pre-fetch usability probe (75%, 85%, 95%)
-                            is_usable = await self.probe_catalog_usability(book_name, cand_url, chaps_cand)
-                            if is_usable:
-                                await _log(f"  ✅ [有效目录锁定] 候选 #{idx} ({cand_url[:38]}...) 通过深水区可用性校验 ({len(chaps_cand)} 章)")
-                                if len(chaps_cand) > len(best_chaps):
-                                    best_meta = meta_cand
-                                    best_chaps = chaps_cand
-                                    best_url = cand_url
-                            else:
-                                await _log(f"  ⚠️ [探活未通过] 候选 #{idx} ({cand_url[:38]}...) 属于付费截断或防爬源，跳过...")
-                    except Exception:
-                        continue
-
-                if best_chaps:
-                    book_meta = best_meta
-                    if not book_meta.get("title") or book_meta["title"] == "未知小说":
-                        book_meta["title"] = book_name
-                    chap_list = best_chaps
-                    source_url = best_url
-                    await _log(f"🏆 [锁定最优目录源] 选用包含 {len(chap_list)} 章的高质量源 ({source_url})")
-                else:
-                    await _log(f"\n❌ 未能在开放网络中匹配到《{book_name}》的有效全本目录。")
-                    await _log("💡 建议：请检查书名拼写是否正确，或直接复制该小说在任意网站的目录页/详情页 URL 传入提取！")
-                    return {}
+                return {}
 
         # Case 2: Catalog Page or Book Detail Page -> Heuristic Catalog Extraction
         elif input_type in (InputType.CATALOG_PAGE, InputType.BOOK_DETAIL_PAGE):
@@ -458,6 +444,12 @@ class UniversalNovelExtractor:
             if book_meta.get("stop_reason"):
                 await _log(f"⚠️ {book_meta['stop_reason']}")
 
+        if input_type == InputType.UNKNOWN_URL:
+            await _log("❌ 页面无法读取，请核对网址和访问状态。")
+            return {}
+        if author and known_author(book_meta.get("author")) != known_author(author):
+            raise ValueError("无法核对指定作者，未写入文件。")
+
         # Fetch chapters with ChapterStorage incremental caching
         if chap_list:
             novel_name_for_tasks = book_meta.get("title") or input_target
@@ -466,12 +458,16 @@ class UniversalNovelExtractor:
             if limit_chapters:
                 target_chaps = target_chaps[:limit_chapters]
 
-            # Check local chapter-level chunk cache
-            cached_indices = self.storage.get_cached_indices(
-                novel_name_for_tasks, book_author, target_chaps, self.pipeline.min_char_length) if book_author and book_author != "未知" else set()
-            needed_chaps = [c for c in target_chaps if c[0] not in cached_indices]
+            # Only read requested chapters. Use the exact rows that were validated.
+            cached = {}
+            if known_author(book_author):
+                for index, title, url, number in target_chaps:
+                    row = self.storage.get_chapter(novel_name_for_tasks, index, book_author)
+                    if self.storage.valid(row, title, self.pipeline.min_char_length, number):
+                        cached[index] = (index, title, row["content"])
+            needed_chaps = [c for c in target_chaps if c[0] not in cached]
 
-            if cached_indices:
+            if cached:
                 hit_count = len(target_chaps) - len(needed_chaps)
                 await _log(f"⚡ [增量命中] 本地已命中 {hit_count}/{len(target_chaps)} 章独立分片，仅需增量拉取 {len(needed_chaps)} 章！")
             else:
@@ -484,7 +480,6 @@ class UniversalNovelExtractor:
                     headers=self.headers,
                     timeout=self.timeout,
                     follow_redirects=True,
-                    verify=False,
                     limits=httpx.Limits(max_connections=35, max_keepalive_connections=25)
                 ) as shared_client:
                     tasks = [
@@ -503,8 +498,6 @@ class UniversalNovelExtractor:
                             await _log(f"📥 增量进度: [{completed}/{total}] {pct:.1f}% ({res[1][:15]}...)")
 
             # Failed placeholders remain visible, without becoming complete cache entries.
-            cached = {index: (index, title, body) for index, title, body
-                      in self.storage.load_all_chapters(novel_name_for_tasks, book_author)}
             cached.update({row[0]: row for row in fetched_results})
             chapters_data = [cached.get(index, (index, title, "【暂缺】"))
                              for index, title, url, number in target_chaps]
@@ -515,21 +508,13 @@ class UniversalNovelExtractor:
                 chapters_data=chapters_data,
                 semaphore=semaphore,
                 log_callback=_log,
-                book_author=book_author
+                book_author=book_author,
+                chapter_urls={row[0]: row[2] for row in target_chaps}
             )
 
-            # Persist to Cache with health rating
-            success_rate = (1.0 - defect_rate) * 100.0
-            if source_url:
-                self.source_cache.set(
-                    book_name=novel_name_for_tasks,
-                    catalog_url=source_url,
-                    total_chapters=len(chap_list),
-                    last_chapter_title=chap_list[-1][1] if chap_list else "",
-                    author=book_meta.get("author", "未知"),
-                    success_rate=success_rate,
-                    status="healthy" if defect_rate < 0.2 else "degraded"
-                )
+            quality = assess_catalog(target_chaps)
+            if not quality.continuous:
+                book_meta["stop_reason"] = f"目录有 {quality.missing} 个缺号，{quality.repeated} 个重复章号"
 
         if not chapters_data:
             await _log("\n❌ 未能提取到任何有效章节正文。")
@@ -547,7 +532,7 @@ class UniversalNovelExtractor:
         if start_chapter > 1 or limit_chapters is not None:
             last_index = max(row[0] for row in chapters_data)
             suffix += f"（章节范围{start_chapter}-{last_index}）"
-        failed = [row for row in chapters_data if "暂缺" in row[2] or "抓取异常" in row[2]]
+        failed = [row for row in chapters_data if is_invalid_body(row[2])]
         partial = bool(failed or book_meta.get("stop_reason"))
         if partial:
             suffix += "（未完整）"
@@ -562,10 +547,20 @@ class UniversalNovelExtractor:
                    for fmt in exporters if fmt in formats}
         if not targets:
             raise ValueError("请至少选择一种有效导出格式。")
+        check_existing_exports(targets.values(), book_title, author, len(chapters_data))
         expected = {path: initial_states.get(path) for path in targets.values()}
         with publish_outputs(list(targets.values()), expected=expected) as staged:
             for fmt, path in targets.items():
                 exporters[fmt].export(staged[path], book_meta, chapters_data, source_url)
+        # Do not replace a good source after a partial task or rejected publication.
+        if (chap_list and source_url and not partial and start_chapter == 1
+                and limit_chapters is None and book_meta.get("title")):
+            self.source_cache.set(
+                book_name=novel_name_for_tasks, catalog_url=source_url,
+                total_chapters=len(chap_list), last_chapter_title=chap_list[-1][1],
+                author=book_author or "未知", success_rate=(1.0 - defect_rate) * 100.0,
+                status="healthy" if defect_rate < 0.2 else "degraded",
+            )
         results.update(targets)
         for fmt, path in targets.items():
             await _log(f"  ✓ [{fmt.upper()} 导出成功] -> {path}")

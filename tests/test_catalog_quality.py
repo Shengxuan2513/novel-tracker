@@ -1,0 +1,128 @@
+"""Offline regressions for catalog selection, publication and range caching."""
+import asyncio
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+
+from core.catalog_quality import assess_catalog, matches_book
+from core.export_guard import check_existing_exports
+from core.formatters import EpubFormatter, JsonFormatter, TxtFormatter
+from core.universal_engine import UniversalNovelExtractor
+from core.url_classifier import InputType
+
+BODY = "山道已有薄霜，石桥暂缺的那块木板被人重新铺好了。" * 35
+META = {"title": "山道", "author": "甲"}
+URL = "https://books.test/catalog"
+
+
+def catalog(*numbers):
+    return [(i, f"第{n}章", f"https://books.test/{n}", n)
+            for i, n in enumerate(numbers, 1)]
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOVEL_TRACKER_DATA_DIR", str(tmp_path))
+    engine = UniversalNovelExtractor(output_dir=str(tmp_path))
+
+    async def fetch(name, index, title, url, *args, **kwargs):
+        return index, title, BODY + title
+    engine.fetch_single_chapter = AsyncMock(side_effect=fetch)
+    return engine
+
+
+def test_no_substring_or_unknown_author_match():
+    assert matches_book(META, "《山 道》", "甲")
+    assert not matches_book(META, "山")
+    assert not matches_book({"title": "山道"}, "山道", "甲")
+    assert not matches_book(META, "山道", "乙")
+    assert assess_catalog(catalog(1, 3, 3, 999999)).missing == 1
+    assert assess_catalog(catalog(1, 10**10)).missing == 10**10 - 2
+
+
+def test_probe_never_uses_fallback_or_records_download_fingerprints(engine):
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
+    with patch("httpx.AsyncClient", return_value=client):
+        assert not asyncio.run(engine.probe_catalog_usability("山道", URL, catalog(1, 2, 3)))
+    engine.fetch_single_chapter.assert_not_called()
+
+
+def test_repeated_preview_does_not_qualify_catalog(engine):
+    with patch("core.universal_engine.fetch_complete_chapter", new=AsyncMock(return_value=BODY)):
+        assert not asyncio.run(engine.probe_catalog_usability("山道", URL, catalog(1, 2, 3)))
+
+
+def test_wrong_title_and_discontinuous_larger_catalog_lose(engine):
+    rows = {
+        "other": (dict(META, title="山道续集"), catalog(1, 2, 3, 4, 5, 6)),
+        "sparse": (META.copy(), catalog(1, 3, 4, 5, 6)),
+        "match": (META.copy(), catalog(1, 2, 3)),
+    }
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=list(rows))
+    engine.catalog_extractor.discover_catalog = AsyncMock(side_effect=rows.get)
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    paths = asyncio.run(engine.extract("山道", formats=["json"]))
+    data = json.loads(Path(paths["json"]).read_text(encoding="utf8"))
+    assert data["total_chapters"] == 3
+    assert data["source_url"] == "match"
+    assert data["complete"] is True
+    assert engine.probe_catalog_usability.await_count == 2
+
+
+def test_author_filter_resolves_ambiguity(engine):
+    rows = {"a": (META, catalog(1, 2)), "b": (dict(META, author="乙"), catalog(1, 2, 3))}
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=list(rows))
+    engine.catalog_extractor.discover_catalog = AsyncMock(side_effect=rows.get)
+    engine.probe_catalog_usability = AsyncMock(return_value=True)
+    with pytest.raises(ValueError, match="同名"):
+        asyncio.run(engine.extract("山道", formats=["txt"]))
+    engine.fetch_single_chapter.assert_not_called()
+    paths = asyncio.run(engine.extract("山道", formats=["txt"], author="甲"))
+    assert "作者：甲" in Path(paths["txt"]).read_text(encoding="utf8")
+
+
+def test_old_cache_cannot_rebind_to_different_book(engine):
+    engine.source_cache.set("山道", URL, 3, "第3章", author="甲")
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(dict(META, author="乙"), catalog(1, 2, 3)))
+    engine.find_authentic_catalog_candidates = AsyncMock(return_value=[])
+    assert not asyncio.run(engine.extract("山道", formats=["txt"]))
+    assert engine.source_cache.get("山道")["author"] == "甲"
+    engine.fetch_single_chapter.assert_not_called()
+
+
+def test_internal_gap_published_separately_and_not_cached(engine, tmp_path):
+    old = tmp_path / "《山道》.txt"
+    old.write_bytes(b"full")
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(1, 3)))
+    paths = asyncio.run(engine.extract(URL, formats=["txt", "json"]))
+    assert old.read_bytes() == b"full"
+    assert "未完整" in paths["txt"]
+    assert "缺号" in json.loads(Path(paths["json"]).read_text(encoding="utf8"))["stop_reason"]
+    assert engine.source_cache.get("山道") is None
+
+
+def test_range_reads_only_selected_cache_rows(engine):
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(1, 2, 3)))
+    engine.storage.save_chapter("山道", 2, "第2章", BODY, author="甲")
+    with patch.object(engine.storage, "get_chapter", wraps=engine.storage.get_chapter) as get:
+        paths = asyncio.run(engine.extract(URL, formats=["txt"], start_chapter=2, limit_chapters=1))
+    assert "暂缺的那块" in Path(paths["txt"]).read_text(encoding="utf8")
+    get.assert_called_once_with("山道", 2, "甲")
+    engine.fetch_single_chapter.assert_not_called()
+    assert engine.source_cache.get("山道") is None
+
+
+@pytest.mark.parametrize("suffix,formatter", [("txt", TxtFormatter), ("epub", EpubFormatter), ("json", JsonFormatter)])
+def test_protect_longer_book_and_other_author(tmp_path, suffix, formatter):
+    path = tmp_path / ("book." + suffix)
+    formatter.export(str(path), META, [(1, "第1章", BODY), (2, "第2章", BODY)])
+    check_existing_exports([path], "山道", "甲", 2)
+    with pytest.raises(ValueError, match="多于"):
+        check_existing_exports([path], "山道", "甲", 1)
+    with pytest.raises(ValueError, match="作者"):
+        check_existing_exports([path], "山道", "乙", 3)

@@ -37,7 +37,7 @@ class TxtFormatter:
 
             for idx, title, content in chapters:
                 clean_content = content.strip()
-                if not clean_content.startswith(title):
+                if not clean_content or clean_content.splitlines()[0].strip() != title:
                     f.write(f"{title}\n\n")
                 f.write(clean_content + "\n\n")
 
