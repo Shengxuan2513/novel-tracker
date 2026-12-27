@@ -300,6 +300,12 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
     import urllib.request
     from core.legado_bridge import LegadoBridge, get_local_ip
 
+    if export_sources is not None:
+        target_path = export_sources if export_sources.strip() else "legado_sources.json"
+        count = LegadoBridge().export_sources(target_path)
+        print(f"已导出 {count} 条书源到 {os.path.abspath(os.path.expanduser(target_path))}")
+        return
+
     if stop or restart:
         try:
             stop_service(port)
@@ -310,7 +316,6 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
             return
 
     lan_ip = get_local_ip()
-    bridge = LegadoBridge()
 
     opds_url = f"http://{lan_ip}:{port}/opds"
     sources_url = f"http://{lan_ip}:{port}/api/legado/sources.json"
@@ -340,14 +345,6 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
     else:
         print("   本地文件: 尚未就绪 (访问链接将重定向至第三方 GitHub Release)")
     print("=" * 65)
-
-    if export_sources is not None:
-        target_path = export_sources if export_sources.strip() else "legado_sources.json"
-        sources = bridge.generate_legado_book_sources()
-        with open(target_path, "w", encoding="utf-8") as f:
-            json.dump(sources, f, ensure_ascii=False, indent=2)
-        print(f"\n[+] 已成功导出 {len(sources)} 条精选书源到: {os.path.abspath(target_path)}\n")
-        return
 
     if info_only:
         return
@@ -480,8 +477,9 @@ def main(argv=None):
     p_legado.add_argument("-s", "--export-sources", nargs="?", const="legado_sources.json", default=None, help="导出 Legado 3.0 兼容书源 JSON 文件")
     p_legado.add_argument("--port", type=port_number, default=5000, help="Web 服务端口，默认 5000")
     p_legado.add_argument("--info", action="store_true", help="仅显示链接信息，不自动驻留启动 Web 服务")
-    p_legado.add_argument("--stop", action="store_true", help="停止当前运行中的后台服务进程")
-    p_legado.add_argument("--restart", action="store_true", help="重启服务并在前台窗口保持运行与输出日志")
+    service_action = p_legado.add_mutually_exclusive_group()
+    service_action.add_argument("--stop", action="store_true", help="停止当前运行中的后台服务进程")
+    service_action.add_argument("--restart", action="store_true", help="重启服务并在前台窗口保持运行与输出日志")
 
     for command in (p_check, p_monitor):
         command.add_argument("--auto-update", action="store_true",
@@ -490,6 +488,9 @@ def main(argv=None):
                              help="配合 --auto-update 选择已有专用书库，默认使用 downloads")
 
     args = parser.parse_args(argv)
+    if (args.command in ("legado", "reader") and (args.stop or args.restart)
+            and (args.info or args.export_sources is not None)):
+        parser.error("停止或重启不能与仅查看、导出书源同时使用")
     if args.command in ("check", "monitor") and args.library_dir is not None:
         if not args.auto_update:
             parser.error("--library-dir 需要同时指定 --auto-update")

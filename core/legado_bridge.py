@@ -7,6 +7,8 @@ Enables bidirectional synergy between NovelTracker and Legado:
 """
 
 import hashlib
+import json
+from pathlib import Path
 import re
 import socket
 import urllib.parse
@@ -22,6 +24,7 @@ from core.book_document import HEADING
 from core.catalog_quality import BOOK_IN_TITLE
 from core.formatters import EpubFormatter
 from core.library_files import iter_library_files
+from core.safe_publish import capture_states, publish_outputs
 from core.versioned_download import file_version
 from core.paths import downloads_dir as default_downloads_dir
 
@@ -202,6 +205,24 @@ class LegadoBridge:
   <link rel="start" href={feed_url} type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
 {chr(10).join(entries)}
 </feed>"""
+
+    def export_sources(self, destination):
+        """Only create new source lists or reuse the exact same exported content."""
+        path = Path(destination).expanduser()
+        if path.is_symlink() or path.name.casefold() in {"config.json", "watchlist.json", "source_cache.json"}:
+            raise ValueError("该路径是配置、书架、缓存或链接，请改用新的书源文件名。")
+        path = path.resolve()
+        sources = self.generate_legado_book_sources()
+        content = json.dumps(sources, ensure_ascii=False, indent=2).encode("utf-8")
+        expected = capture_states([path])
+        if expected[str(path)] is not None:
+            if (path.is_file() and path.stat().st_size == len(content)
+                    and path.read_bytes() == content):
+                return len(sources)
+            raise ValueError("目标文件已存在且内容不同，请指定新的书源文件名。")
+        with publish_outputs([path], expected=expected) as staged:
+            Path(staged[str(path)]).write_bytes(content)
+        return len(sources)
 
     def generate_legado_book_sources(self) -> List[dict]:
         """
