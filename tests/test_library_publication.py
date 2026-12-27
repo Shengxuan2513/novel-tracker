@@ -135,6 +135,20 @@ def test_snapshot_recovers_truncation_and_serializes_same_version(tmp_path):
     assert original.read_bytes() == source.read_bytes()
 
 
+def test_generated_lock_and_snapshot_can_be_longer_than_windows_book_path(tmp_path):
+    # The book fits under MAX_PATH, but generated names include a full digest.
+    root = tmp_path.resolve()
+    directory = root / ("d" * max(1, 202 - len(str(root))))
+    directory.mkdir()
+    path = directory / "book.txt"
+    with publish_outputs([path]) as staged:
+        Path(staged[str(path)]).write_bytes(b"edition")
+    version = file_version(path.stat())
+    snapshot = snapshot_file(path, version)
+    assert snapshot.read_bytes() == path.read_bytes() == b"edition"
+    assert snapshot_file(path, version) == snapshot
+
+
 def test_publication_boundary_across_live_routes(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVEL_TRACKER_DATA_DIR", str(tmp_path / "data"))
     root = tmp_path / "library"

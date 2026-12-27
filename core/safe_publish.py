@@ -13,6 +13,8 @@ from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from functools import wraps
 
+from core.paths import internal_path
+
 _GUARD = threading.Lock()
 _LOCKS = {}
 
@@ -109,7 +111,7 @@ def _process_lock(target):
     directory = target.parent / ".novel-locks"
     directory.mkdir(exist_ok=True)
     path = directory / (hashlib.sha256(str(target).encode()).hexdigest() + ".lock")
-    with path.open("a+b") as lockfile:
+    with internal_path(path).open("a+b") as lockfile:
         lockfile.seek(0, os.SEEK_END)
         if lockfile.tell() == 0:
             lockfile.write(b"0")

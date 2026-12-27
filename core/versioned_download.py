@@ -7,6 +7,8 @@ import stat
 import tempfile
 import threading
 
+from core.paths import internal_path
+
 # Bound lock storage while letting readers of unrelated books copy in parallel.
 _LOCKS = tuple(threading.Lock() for _ in range(64))
 
@@ -34,7 +36,7 @@ def snapshot_file(path, version):
             raise StaleDownload
         cache = path.parent / ".download-snapshots"
         cache.mkdir(exist_ok=True)
-        target = cache / (key + path.suffix)
+        target = internal_path(cache / (key + path.suffix))
         try:
             saved = target.lstat()
         except FileNotFoundError:
