@@ -17,3 +17,17 @@ def data_dir():
 
 def downloads_dir():
     return str(data_dir() / "downloads")
+
+
+def internal_path(path: Path) -> Path:
+    """Allow generated lock and snapshot names to exceed Win32 MAX_PATH."""
+    if os.name != "nt":
+        return path
+    name = os.path.abspath(path)
+    # The legacy 260-unit limit includes a terminator. Emoji may use two units.
+    units = len(name.encode("utf-16-le", "surrogatepass")) // 2
+    if units < 260 or name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)

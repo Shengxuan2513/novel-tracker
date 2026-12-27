@@ -10,9 +10,9 @@
     "title_selector": "h1",
     "body_selector": "#content",
     "remove_selectors": ["script", "style", ".toplink", ".footlink"],
-    "clean_regexes": [
-      "飘天文学.*最快更新.*",
-      "piaotian"
+    "clean_line_regexes": [
+      "飘天文学[\\s:：|_-]*最快更新(?:[\\s:：]*(?:https?://)?(?:www\\.)?piaotian\\.com/?)?[。！!]*",
+      "piaotian|(?:https?://)?(?:www\\.)?piaotian\\.com/?"
     ]
   }
 }

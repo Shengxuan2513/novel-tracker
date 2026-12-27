@@ -1,0 +1,4 @@
+include scripts/novel_relay.user.js
+include scripts/book_health_auditor.py scripts/gap_filler.py scripts/incremental_updater.py
+include scripts/check_wheel.py
+recursive-include docs *.md

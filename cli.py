@@ -18,11 +18,14 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
         pass
 
 from sources import SourceManager
+from sources.matching import AmbiguousBook, progress_candidate
 from core.tracker import NovelTracker
-from core.notifier import Notifier
+from core.notifier import NotificationDeliveryError, Notifier
 from core.downloader import NovelDownloader
+from core.extraction_jobs import result_status
 from core.universal_engine import UniversalNovelExtractor
 from core.paths import downloads_dir
+from core.catalog_quality import known_author
 from core.service_process import find_pid_by_port, stop_service
 
 
@@ -46,10 +49,17 @@ async def cmd_search(novel_name: str):
     elapsed = time.time() - start_time
     
     if not all_results:
-        print(f"\n❌ 未能找到《{novel_name}》的最新章节信息，请检查书名是否输入正确。")
-        return
+        print(f"\n❌ 未能找到《{novel_name}》的最新章节信息，请核对书名或稍后重试。")
+        raise SystemExit(2)
 
     print(f"✅ 检索完成 (耗时 {elapsed:.2f} 秒，共获取 {len(all_results)} 条来源数据)\n")
+    try:
+        best_result = progress_candidate(novel_name, "", best_result, all_results) or best_result
+    except AmbiguousBook:
+        print("检索到不同作者的同名书，关注时请使用 --author 指定作者。")
+        for row in all_results:
+            print(f"  {row.author} · {row.latest_chapter_title} · {row.source_name}")
+        return
     
     print("┌" + "─" * 68 + "┐")
     print(f"│ 🏆 【全网最新章节推荐】")
@@ -73,13 +83,19 @@ async def cmd_search(novel_name: str):
         print("-" * 68 + "\n")
 
 
-async def cmd_follow(novel_name: str):
+async def cmd_follow(novel_name: str, author: str = ""):
     """Search for novel and add it to watchlist."""
+    if author and not known_author(author):
+        raise ValueError("请提供可核实的作者名。")
     print(f"\n➕ 正在检索并关注小说：《{novel_name}》...")
     manager = SourceManager()
     best, all_res = await manager.search_novel(novel_name)
-    
     tracker = NovelTracker()
+    previous = tracker.get_book(novel_name) or {}
+    try:
+        best = progress_candidate(novel_name, author or previous.get("author"), best, all_res)
+    except AmbiguousBook as error:
+        raise ValueError(f"{error} 可使用 --author 作者名。") from error
     if best:
         tracker.add_book(
             book_name=novel_name,
@@ -92,17 +108,19 @@ async def cmd_follow(novel_name: str):
         print(f"🎉 关注成功！已将《{novel_name}》加入追更书架。")
         print(f"   当前记录章节: {best.latest_chapter_title} (来源: {best.source_name})")
     else:
-        tracker.add_book(book_name=novel_name)
+        tracker.add_book(book_name=novel_name, author=author)
         print(f"⚠️ 暂未搜索到即时章节，已将《{novel_name}》加入书架，后续将自动监控。")
 
 
 def cmd_unfollow(novel_name: str):
     """Remove novel from watchlist."""
     tracker = NovelTracker()
-    if tracker.remove_book(novel_name):
-        print(f"\n🗑️ 已将《{novel_name}》从追更书架移除。")
+    displayed = novel_name if novel_name.startswith("《") and novel_name.endswith("》") else f"《{novel_name}》"
+    if tracker.remove_book(novel_name, allow_brackets=True):
+        print(f"\n🗑️ 已将{displayed}从追更书架移除。")
     else:
-        print(f"\n❌ 书架中未找到《{novel_name}》。")
+        print(f"\n❌ 书架中未找到{displayed}。")
+        raise SystemExit(2)
 
 
 def cmd_list():
@@ -131,47 +149,72 @@ def cmd_list():
     print("=" * 72 + "\n")
 
 
-async def cmd_check():
-    """Check updates for all followed books."""
+async def cmd_check(auto_update=False, library_dir=None):
+    """Check a shelf snapshot. A failed book should never stop the next one."""
     tracker = NovelTracker()
     notifier = Notifier()
     books = tracker.get_all()
-    
     if not books:
         print("\n书架中暂无追更小说，请先使用 `python cli.py follow <书名>` 添加。\n")
-        return
+        return 0
 
     print(f"\n⚡ 开始检查书架更新 (共 {len(books)} 本小说)...")
     manager = SourceManager()
-    
-    update_count = 0
-    for b in books:
-        name = b["book_name"]
+    updates = None
+    if auto_update:
+        from core.auto_update import AutoUpdates
+        updates = AutoUpdates(tracker, books, library_dir)
+        print(f"已启用自动续更，书库目录为 {updates.directory}")
+
+    update_count = failed = skipped = written = current = delivery_failures = 0
+    for book in books:
+        name = book["book_name"]
         print(f"🔎 正在检查: 《{name}》...")
-        best, _ = await manager.search_novel(name)
-        if best:
+        try:
+            result = await updates.sync(book) if updates else None
+            incomplete = False
+            if result is not None:
+                progress, status = result
+                incomplete = status == "incomplete"
+                written += status == "updated"
+                current += status == "current"
+            else:
+                if updates:
+                    print("  未找到专用 TXT 或 EPUB，本轮仅检查更新。")
+                    skipped += 1
+                best, results = await manager.search_novel(name)
+                best = progress_candidate(name, book.get("author"), best, results)
+                if not best:
+                    raise ValueError("未找到书名、作者和章号可核实的搜索结果。")
+                progress = dict(new_chapter_title=best.latest_chapter_title,
+                                new_chapter_num=best.latest_chapter_num,
+                                new_chapter_url=best.latest_chapter_url,
+                                source_name=best.source_name)
             is_new, old_title = tracker.check_and_update(
-                book_name=name,
-                new_chapter_title=best.latest_chapter_title,
-                new_chapter_num=best.latest_chapter_num,
-                new_chapter_url=best.latest_chapter_url,
-                source_name=best.source_name
-            )
+                book_name=name, expected_follow_id=book.get("follow_id", ""), **progress)
             if is_new:
                 update_count += 1
-                notifier.notify_update(
-                    book_name=name,
-                    new_chapter=best.latest_chapter_title,
-                    old_chapter=old_title,
-                    chapter_url=best.latest_chapter_url,
-                    source_name=best.source_name
-                )
+                try:
+                    notifier.notify_update(
+                        book_name=name, new_chapter=progress["new_chapter_title"],
+                        old_chapter=old_title, chapter_url=progress["new_chapter_url"],
+                        source_name=progress["source_name"])
+                except NotificationDeliveryError as error:
+                    delivery_failures += 1
+                    print(f"  ⚠️ 《{name}》进度已保存，通知未送达。失败渠道为 {error}，不会自动重发。")
             else:
-                print(f"  ✓ 《{name}》暂无更新 (当前: {best.latest_chapter_title})")
-        else:
-            print(f"  ⚠️ 《{name}》本次未检索到新数据")
+                print(f"  目录最新章节为 {progress['new_chapter_title']}")
+            failed += incomplete
+        except Exception as error:
+            print(f"  ⚠️ 《{name}》检查未完成：{error}")
+            failed += 1
 
-    print(f"\n🏁 检查完成！共发现 {update_count} 本小说有更新。\n")
+    print(f"\n🏁 检查完成！共发现 {update_count} 本小说有更新，{failed} 本未完成。")
+    if delivery_failures:
+        print(f"另有 {delivery_failures} 本的通知未能全部送达，请核对通知配置。")
+    if updates:
+        print(f"本地续更完成 {written} 本，已是最新 {current} 本，仅检查 {skipped} 本。")
+    return 2 if failed or delivery_failures else 0
 
 
 async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: Optional[int], output: str, concurrency: int):
@@ -179,30 +222,35 @@ async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: O
     if not url:
         results = await UniversalNovelExtractor(output_dir=output, concurrency=concurrency).extract(
             novel_name, formats=["txt"], start_chapter=start, limit_chapters=limit)
-        if not results:
+        if result_status(results) != "completed":
             raise SystemExit(2)
         return
     downloader = NovelDownloader(output_dir=output, concurrency=concurrency)
-    await downloader.download_novel(
+    path = await downloader.download_novel(
         novel_name=novel_name,
         catalog_url=url,
         start_chapter=start,
         limit_chapters=limit
     )
+    if not path or result_status({"txt": path}) != "completed":
+        raise SystemExit(2)
 
 
-async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str, concurrency: int):
+async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str,
+                      concurrency: int, author: str = "", refresh_chapters: bool = False):
     """Extract novel from arbitrary URL or book title into TXT/EPUB/JSON."""
     format_list = [f.strip().lower() for f in formats.split(",") if f.strip()]
     extractor = UniversalNovelExtractor(output_dir=output, concurrency=concurrency)
     results = await extractor.extract(
         input_target=target,
+        author=author,
         formats=format_list,
         start_chapter=start,
         limit_chapters=limit,
-        custom_output_dir=output
+        custom_output_dir=output,
+        refresh_chapters=refresh_chapters,
     )
-    if not results or any("（未完整）" in os.path.basename(path) for path in results.values()):
+    if result_status(results) != "completed":
         raise SystemExit(2)
 
 
@@ -231,10 +279,10 @@ async def cmd_audit(file_path: str, fix: bool, source: Optional[str], threshold:
                 print(f"  - [{d['type']}] 第 {d['chapter_num']} 章 ({d['title']}): {d['reason']}")
             print(f"\n💡 提示：运行 `python cli.py audit \"{file_path}\" --fix` 即可一键自动修复！")
         else:
-            print("✅ 全书 100% 完整，无任何断章、残缺或污染！")
+            print("✅ 已识别的章节未发现断号或明显正文异常。")
 
 
-async def cmd_monitor(interval_minutes: int):
+async def cmd_monitor(interval_minutes: int, auto_update=False, library_dir=None):
     """Run continuous monitoring loop."""
     print(f"\n🔄 进入自动后台监控模式，每 {interval_minutes} 分钟检查一次更新...")
     print("按 Ctrl+C 可随时退出监控。\n")
@@ -242,7 +290,8 @@ async def cmd_monitor(interval_minutes: int):
     while True:
         try:
             print(f"\n⏰ [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 触发定时更新检测...")
-            await cmd_check()
+            if await cmd_check(auto_update=auto_update, library_dir=library_dir):
+                print("部分书籍未完成，下轮继续重试。")
             print(f"💤 休眠等待下次检查 ({interval_minutes} 分钟后)...")
             await asyncio.sleep(interval_minutes * 60)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -259,6 +308,12 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
     import urllib.request
     from core.legado_bridge import LegadoBridge, get_local_ip
 
+    if export_sources is not None:
+        target_path = export_sources if export_sources.strip() else "legado_sources.json"
+        count = LegadoBridge().export_sources(target_path)
+        print(f"已导出 {count} 条书源到 {os.path.abspath(os.path.expanduser(target_path))}")
+        return
+
     if stop or restart:
         try:
             stop_service(port)
@@ -269,7 +324,6 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
             return
 
     lan_ip = get_local_ip()
-    bridge = LegadoBridge()
 
     opds_url = f"http://{lan_ip}:{port}/opds"
     sources_url = f"http://{lan_ip}:{port}/api/legado/sources.json"
@@ -291,22 +345,14 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
     print(f"   URL: {sources_url}")
     print("   操作: 打开阅读 App -> 我的 -> 书源管理 -> 右上角菜单 -> 网络导入")
     print("-" * 65)
-    print("3. [Legado 3.26 arm64 官方安装包]")
+    print("3. [Legado 3.26 arm64 安装包]")
     print(f"   手机下载: {apk_url}")
     if os.path.exists(local_apk):
         size_mb = os.path.getsize(local_apk) / (1024 * 1024)
         print(f"   本地文件: {local_apk} ({size_mb:.2f} MB)")
     else:
-        print("   本地文件: 尚未就绪 (访问链接将自动重定向至官方发布源)")
+        print("   本地文件: 尚未就绪 (访问链接将重定向至第三方 GitHub Release)")
     print("=" * 65)
-
-    if export_sources is not None:
-        target_path = export_sources if export_sources.strip() else "legado_sources.json"
-        sources = bridge.generate_legado_book_sources()
-        with open(target_path, "w", encoding="utf-8") as f:
-            json.dump(sources, f, ensure_ascii=False, indent=2)
-        print(f"\n[+] 已成功导出 {len(sources)} 条精选书源到: {os.path.abspath(target_path)}\n")
-        return
 
     if info_only:
         return
@@ -317,7 +363,11 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/legado/info")
         with urllib.request.urlopen(req, timeout=0.8) as resp:
             if resp.status == 200:
-                is_running = json.load(resp).get("service") == "novel-tracker"
+                info = json.load(resp)
+                is_running = info.get("service") == "novel-tracker"
+                if is_running and info.get("lan_enabled") is False:
+                    print("当前端口仅允许本机访问。请停止原服务，或用 legado --port 指定其他端口。")
+                    raise SystemExit(1)
     except Exception:
         pass
 
@@ -356,7 +406,7 @@ def port_number(value):
     return number
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="全网小说最新章节聚合、监控与通用提取系统",
         formatter_class=argparse.RawTextHelpFormatter
@@ -370,6 +420,7 @@ def main():
     # follow
     p_follow = subparsers.add_parser("follow", help="将小说添加到追更书架")
     p_follow.add_argument("name", type=str, help="小说名称")
+    p_follow.add_argument("--author", default="", help="指定作者，防止同名书混淆")
 
     # unfollow
     p_unfollow = subparsers.add_parser("unfollow", help="从追更书架移除小说")
@@ -379,7 +430,7 @@ def main():
     subparsers.add_parser("list", help="查看追更书架中的所有小说")
 
     # check
-    subparsers.add_parser("check", help="立即检查书架所有小说的更新状态")
+    p_check = subparsers.add_parser("check", allow_abbrev=False, help="立即检查书架所有小说的更新状态")
 
     # download
     p_download = subparsers.add_parser("download", help="下载小说章节到本地 TXT 文件")
@@ -393,6 +444,8 @@ def main():
     # extract (Universal Extractor)
     p_extract = subparsers.add_parser("extract", help="通用小说提取器：输入任意小说 URL（详情/目录/单章）或书名，一键导出 TXT/EPUB/JSON")
     p_extract.add_argument("target", type=str, help="任意小说相关 URL（详情页/目录页/单章阅读页）或小说名称")
+    p_extract.add_argument("--refresh-chapters", action="store_true", help="忽略章节缓存，重新获取所选范围的正文")
+    p_extract.add_argument("--author", default="", help="仅使用可核实该作者的目录，适用于同名作品")
     p_extract.add_argument("-f", "--format", type=str, default="txt,epub", help="导出格式，逗号分隔，如 txt,epub,json 或 all，默认 txt,epub")
     p_extract.add_argument("--start", type=positive_int, default=1, help="起始章节序号，默认 1")
     p_extract.add_argument("--limit", type=positive_int, default=None, help="最多提取章节数（可选）")
@@ -413,18 +466,18 @@ def main():
     p_audit.add_argument("-t", "--threshold", type=positive_int, default=350, help="章节字数过短下限阈值，默认 350")
 
     # relay (Browser Relay Server)
-    p_relay = subparsers.add_parser("relay", help="启动本地浏览器接力服务，配合油猴脚本一键同步任何受盾保护小说")
+    p_relay = subparsers.add_parser("relay", help="启动本地浏览器接力服务，接收浏览器中手动确认的章节正文")
     p_relay.add_argument("--port", type=port_number, default=8765, help="监听端口，默认 8765")
     p_relay.add_argument("-o", "--output", type=str, default=downloads_dir(), help="输出文件夹，默认固定数据目录下的 downloads")
 
     # web (Web Dashboard GUI)
     p_web = subparsers.add_parser("web", help="启动可视化 Web 控制台界面（一键提取、书架管理与文件下载）")
-    p_web.add_argument("--host", type=str, default="0.0.0.0", help="Web 监听主机地址，默认 0.0.0.0 (支持局域网移动设备访问)")
+    p_web.add_argument("--host", type=str, default="127.0.0.1", help="默认只监听本机。可信局域网共享可指定 0.0.0.0")
     p_web.add_argument("--port", type=port_number, default=5000, help="Web 监听端口，默认 5000")
     p_web.add_argument("--no-open", action="store_true", help="不自动打开默认浏览器")
 
     # monitor
-    p_monitor = subparsers.add_parser("monitor", help="启动持续监控模式")
+    p_monitor = subparsers.add_parser("monitor", allow_abbrev=False, help="启动持续监控模式")
     p_monitor.add_argument("-i", "--interval", type=positive_int, default=15, help="检查间隔（分钟），默认 15 分钟")
 
     # legado (Legado 3.0 Integration)
@@ -432,10 +485,26 @@ def main():
     p_legado.add_argument("-s", "--export-sources", nargs="?", const="legado_sources.json", default=None, help="导出 Legado 3.0 兼容书源 JSON 文件")
     p_legado.add_argument("--port", type=port_number, default=5000, help="Web 服务端口，默认 5000")
     p_legado.add_argument("--info", action="store_true", help="仅显示链接信息，不自动驻留启动 Web 服务")
-    p_legado.add_argument("--stop", action="store_true", help="停止当前运行中的后台服务进程")
-    p_legado.add_argument("--restart", action="store_true", help="重启服务并在前台窗口保持运行与输出日志")
+    service_action = p_legado.add_mutually_exclusive_group()
+    service_action.add_argument("--stop", action="store_true", help="停止当前运行中的后台服务进程")
+    service_action.add_argument("--restart", action="store_true", help="重启服务并在前台窗口保持运行与输出日志")
 
-    args = parser.parse_args()
+    for command in (p_check, p_monitor):
+        command.add_argument("--auto-update", action="store_true",
+                             help="续更书库内已有的《书名》.txt / .epub，默认仅提醒")
+        command.add_argument("--library-dir", metavar="DIR",
+                             help="配合 --auto-update 选择已有专用书库，默认使用 downloads")
+
+    args = parser.parse_args(argv)
+    if (args.command in ("legado", "reader") and (args.stop or args.restart)
+            and (args.info or args.export_sources is not None)):
+        parser.error("停止或重启不能与仅查看、导出书源同时使用")
+    if args.command in ("check", "monitor") and args.library_dir is not None:
+        if not args.auto_update:
+            parser.error("--library-dir 需要同时指定 --auto-update")
+        args.library_dir = os.path.expanduser(args.library_dir)
+        if not os.path.isdir(args.library_dir):
+            parser.error("--library-dir 必须是已有目录")
 
     if not args.command:
         print_banner()
@@ -446,17 +515,19 @@ def main():
         if args.command == "search":
             asyncio.run(cmd_search(args.name))
         elif args.command == "follow":
-            asyncio.run(cmd_follow(args.name))
+            asyncio.run(cmd_follow(args.name, args.author))
         elif args.command == "unfollow":
             cmd_unfollow(args.name)
         elif args.command == "list":
             cmd_list()
         elif args.command == "check":
-            asyncio.run(cmd_check())
+            status = asyncio.run(cmd_check(args.auto_update, args.library_dir))
+            if status:
+                raise SystemExit(status)
         elif args.command == "download":
             asyncio.run(cmd_download(args.name, args.url, args.start, args.limit, args.output, args.concurrency))
         elif args.command == "extract":
-            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency))
+            asyncio.run(cmd_extract(args.target, args.format, args.start, args.limit, args.output, args.concurrency, args.author, args.refresh_chapters))
         elif args.command in ("update-file", "update"):
             asyncio.run(cmd_update_file(args.file, args.source, args.concurrency))
         elif args.command in ("audit", "check-file"):
@@ -472,7 +543,7 @@ def main():
         elif args.command in ("legado", "reader"):
             cmd_legado(args.export_sources, args.port, args.info, args.stop, args.restart)
         elif args.command == "monitor":
-            asyncio.run(cmd_monitor(args.interval))
+            asyncio.run(cmd_monitor(args.interval, args.auto_update, args.library_dir))
     except Exception as error:
         print(f"❌ 操作未完成：{error}")
         raise SystemExit(1)

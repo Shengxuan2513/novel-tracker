@@ -2,6 +2,7 @@
 DuckDuckGo HTML Search Source.
 """
 
+import logging
 import re
 import urllib.parse
 from typing import List
@@ -9,6 +10,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .base import BaseSource, NovelSearchResult
+from .matching import mentions_book, snippet_author
 from core.parser import extract_chapter_number
 
 
@@ -26,8 +28,7 @@ class DuckDuckGoSearchSource(BaseSource):
             async with httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             ) as client:
                 resp = await client.post(url, data={"q": query})
                 if resp.status_code != 200:
@@ -55,7 +56,7 @@ class DuckDuckGoSearchSource(BaseSource):
                         if m:
                             page_url = urllib.parse.unquote(m.group(1))
 
-                    if novel_name not in combined:
+                    if not mentions_book(novel_name, title_text, snippet_text):
                         continue
 
                     # Find chapters
@@ -87,8 +88,7 @@ class DuckDuckGoSearchSource(BaseSource):
                             best_ch_title = ch_clean
 
                     if best_ch_title:
-                        author_match = re.search(r'作者[:：\s]*([^\s,，。；|_\-—]{1,10})', combined)
-                        author = author_match.group(1).strip() if author_match else "未知"
+                        author = snippet_author(combined)
 
                         results.append(NovelSearchResult.create(
                             book_name=novel_name,
@@ -100,7 +100,9 @@ class DuckDuckGoSearchSource(BaseSource):
                             source_name="DuckDuckGo",
                             source_domain="duckduckgo.com"
                         ))
-        except Exception:
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "搜索来源 %s 无法返回结果（%s）", self.domain, type(error).__name__
+            )
 
         return results

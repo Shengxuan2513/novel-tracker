@@ -1,5 +1,7 @@
 # 🗺️ Novel-Tracker 2.0 全景架构演进与全阶段技术路线规划 (Master Roadmap)
 
+> 本文保留早期设计与规划。当前使用方式请查看 [README](../README.md)、[书源选择与正文校验](source-quality.md) 和[自动续更说明](auto-update.md)。
+
 > 本文档汇聚了自愈机制实测复盘，以及深度借鉴 **owllook**、**so-novel**、**KindleHelper**、**timotaoshu**、**BookReader** 等 5 大优秀开源项目设计思想后的全景演进路线图。
 
 ---

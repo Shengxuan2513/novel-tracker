@@ -36,3 +36,7 @@ class SourceExhaustedError(NovelTrackerException):
 class NetworkProbeError(NovelTrackerException):
     """Raised when metadata probing fails due to network or anti-bot restriction."""
     pass
+
+
+class BookIdentityConflict(NetworkProbeError):
+    """A page explicitly belongs to another book or author."""

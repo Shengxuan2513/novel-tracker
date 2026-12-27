@@ -11,9 +11,11 @@
     "body_selector": "#txtcontent, .txtnav, .content",
     "remove_selectors": [".ad_content", ".bottom-link", "script", "style", ".hide720", ".show720"],
     "clean_regexes": [
-      "69书吧.*",
-      "请记住本书首发域名.*",
-      "最新网址.*"
+      "(?m)(?<=[。！？.!?])69书吧(?:请记住本书首发域名|最新网址)[：: \\t　]*(?:(?:https?://)?[a-z0-9.-]+(?:/[a-z0-9_./?&=%#-]*)?)?[ \\t　]*$"
+    ],
+    "clean_line_regexes": [
+      "69书吧",
+      "(?:69书吧)?(?:请记住本书首发域名|最新网址)[：:\\s]*(?:(?:https?://)?[a-z0-9.-]+(?:/[a-z0-9_./?&=%#-]*)?)?"
     ]
   }
 }

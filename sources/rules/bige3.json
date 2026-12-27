@@ -10,10 +10,9 @@
     "title_selector": "h1, .content h1",
     "body_selector": "#content, #chaptercontent, .showtxt",
     "remove_selectors": ["script", "style", ".readinline", ".bottem"],
-    "clean_regexes": [
-      "笔趣阁.*最新章节.*",
-      "请记住本书首发.*",
-      "www\\.bige3\\.cc"
+    "clean_line_regexes": [
+      "(?:笔趣阁[\\s:：|_-]*最新章节|请记住本书首发(?:域名)?)(?:[\\s:：]*(?:https?://)?(?:www\\.)?bige3\\.cc/?)?[。！!]*",
+      "(?:https?://)?(?:www\\.)?bige3\\.cc/?"
     ]
   }
 }

@@ -38,3 +38,7 @@ client/legado-source/
 
 # Immutable book download snapshots
 **/.download-snapshots/
+
+# Local downloads and test output
+/downloads/
+/test_downloads/

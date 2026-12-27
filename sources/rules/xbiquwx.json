@@ -9,11 +9,10 @@
   "content": {
     "title_selector": ".bookname h1",
     "body_selector": "#content",
-    "remove_selectors": ["script", "style", ".bottem2", "p[style*='color:red']"],
-    "clean_regexes": [
-      "新笔趣阁.*最快更新.*",
-      "请收藏本站.*",
-      "http://www\\.xbiquwx\\.la"
+    "remove_selectors": ["script", "style", ".bottem2"],
+    "clean_line_regexes": [
+      "(?:新笔趣阁[\\s:：|_-]*最快更新|请收藏本站)(?:[\\s:：]*(?:https?://)?(?:www\\.)?xbiquwx\\.la/?)?[。！!]*",
+      "(?:https?://)?(?:www\\.)?xbiquwx\\.la/?"
     ]
   }
 }

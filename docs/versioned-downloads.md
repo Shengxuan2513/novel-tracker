@@ -2,14 +2,14 @@
 
 EPUB 是 ZIP 文件。远程阅读器缓存的章节偏移只对特定版本有效，原文件更新后不能继续用旧偏移读取新版文件。
 
-OPDS acquisition 地址使用 `/api/download/version/<mtime_ns>-<size>/<filename>`；书籍的 Atom ID 仍由文件名生成，更新内容不改变 ID。相同文件未变时 URL 保持稳定。
+OPDS 下载链接和 WebDAV 文件列表中的 `href` 统一使用 `/api/download/version/<mtime_ns>-<size>/<filename>`。OPDS 中书籍的 Atom ID 仍由文件名生成，更新内容不改变 ID。相同文件未变时 URL 保持稳定。
 
 - 当前版本：返回不可变的磁盘快照，通过 aiohttp FileResponse 支持 GET、HEAD、Range、ETag 和 HTTP 条件请求。
 - 过期版本：返回 `410 Gone`，`Cache-Control: no-store`，并通过 `X-NovelTracker-Latest-URL` 返回同源相对地址。
 - 文件不存在：返回 404。
 - 原 `/api/download/<filename>` 保持兼容，直接提供当前文件；它不具备版本快照保证。
 
-#5 中的配套阅读修复版支持该更新头，可在打开书籍检查版本时跟随最新地址。普通客户端收到 410 后需要刷新 OPDS 并重新获取；已经完整下载的手机副本仍需下载更新。
+#5 中的配套阅读修复版支持该更新头，可在打开书籍检查版本时跟随最新地址。普通客户端收到 410 后需要刷新 OPDS 或 WebDAV 文件列表，从新版文件开头重新读取。已经完整下载的手机副本仍需下载更新。
 Atom ID 保持稳定避免目录将更新发布为新的条目，但客户端如何按 URL 去重/导入仍需手机实测。
 
 首次读取每个文件版本时，后台线程将文件复制到下载目录的 `.download-snapshots/`。复制前后核对源文件状态；复制期间发生更新会拒绝本次读取并返回 410。发送时源文件再次变化也不会改变快照字节。同一版本后续请求复用快照。

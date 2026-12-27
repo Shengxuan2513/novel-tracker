@@ -16,6 +16,8 @@ from core.safe_publish import atomic_export
 
 
 class EpubFormatter:
+    INCOMPLETE_DESCRIPTION = "未完整，部分章节可能缺失"
+
     @staticmethod
     @atomic_export
     def export(
@@ -81,7 +83,7 @@ p {
             ncx_navpoints = []
             nav_toc_li = []
 
-            for idx, title, content in chapters:
+            for order, (idx, title, content) in enumerate(chapters, 1):
                 escaped_title = html.escape(title)
                 raw_lines = [l.strip() for l in content.strip().split("\n") if l.strip()]
                 # Skip first line if title is duplicated
@@ -105,7 +107,7 @@ p {
 
                 manifest_items.append(f'<item id="chap_{idx}" href="{chap_filename}" media-type="application/xhtml+xml"/>')
                 spine_items.append(f'<itemref idref="chap_{idx}"/>')
-                ncx_navpoints.append(f"""    <navPoint id="np_{idx}" playOrder="{idx}">
+                ncx_navpoints.append(f"""    <navPoint id="np_{idx}" playOrder="{order}">
         <navLabel><text>{escaped_title}</text></navLabel>
         <content src="{chap_filename}"/>
     </navPoint>""")
@@ -115,7 +117,7 @@ p {
             toc_ncx = f"""<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
     <head>
-        <meta name="dtb:uid" content="{book_uuid}"/>
+        <meta name="dtb:uid" content="urn:uuid:{book_uuid}"/>
         <meta name="dtb:depth" content="1"/>
         <meta name="dtb:totalPageCount" content="0"/>
         <meta name="dtb:maxPageNumber" content="0"/>
@@ -148,6 +150,9 @@ p {
             zf.writestr("OEBPS/nav.xhtml", nav_xhtml)
 
             # 7. OEBPS/content.opf
+            description = ""
+            if book_meta.get("complete") is False:
+                description = f"<dc:description>{EpubFormatter.INCOMPLETE_DESCRIPTION}</dc:description>"
             content_opf = f"""<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookID" version="3.0">
     <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
@@ -155,6 +160,7 @@ p {
         <dc:title>{html.escape(book_title)}</dc:title>
         <dc:creator>{html.escape(author)}</dc:creator>
         <dc:language>zh-CN</dc:language>
+        {description}
         <meta property="dcterms:modified">{mod_time}</meta>
     </metadata>
     <manifest>

@@ -1,57 +1,41 @@
-"""
-Persistent Source Cache and URL Router.
-Caches verified authentic catalog URLs for novels to enable sub-second direct extractions
-and prevent regression to truncated/preview search results.
-"""
+"""Persistent cache for source selection, shared by the CLI and web service."""
 
-import json
-import os
+import warnings
 from datetime import datetime
 from typing import Dict, Optional
+
+from core.catalog_quality import known_author, unwrap_title
+from core.json_store import JsonRecordStore
 from core.paths import data_dir
+from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
+from core.safe_publish import ConcurrentBookChange
 
 
-class SourceCache:
+def _key(book_name: str) -> str:
+    return unwrap_title(book_name)
+
+
+class SourceCache(JsonRecordStore):
     def __init__(self, storage_path: Optional[str] = None):
-        if storage_path is None:
-            base_dir = data_dir()
-            self.storage_path = os.path.join(base_dir, "source_cache.json")
-        else:
-            self.storage_path = storage_path
+        super().__init__(storage_path or data_dir() / "source_cache.json", optional=True)
 
-        self.data: Dict[str, dict] = {}
-        self.load()
+    @staticmethod
+    def _validate(records) -> None:
+        JsonRecordStore._validate(records)
+        for item in records.values():
+            if (not isinstance(item.get("author", ""), str)
+                    or not isinstance(item.get("catalog_url", ""), str)
+                    or not isinstance(item.get("last_chapter_title", ""), str)
+                    or not isinstance(item.get("total_chapters", 0), int)):
+                raise ValueError("书源缓存字段无效")
 
-    def load(self) -> None:
-        """Load source cache from disk."""
-        if os.path.exists(self.storage_path):
-            try:
-                with open(self.storage_path, "r", encoding="utf-8") as f:
-                    self.data = json.load(f)
-            except Exception:
-                self.data = {}
-        else:
-            self.data = {}
-
-    def save(self) -> None:
-        """Save source cache to disk safely with atomic replace."""
-        os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-        tmp_path = f"{self.storage_path}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
-            if os.path.exists(self.storage_path):
-                os.replace(tmp_path, self.storage_path)
-            else:
-                os.rename(tmp_path, self.storage_path)
-        except Exception:
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
-
-    def get(self, book_name: str) -> Optional[dict]:
-        """Get cached source info for a novel."""
-        clean_name = book_name.strip().replace("《", "").replace("》", "")
-        return self.data.get(clean_name)
+    def get(self, book_name: str, author: str = "") -> Optional[dict]:
+        """Reject an ambiguous title when the caller supplies a known author."""
+        record = self._records().get(_key(book_name))
+        expected = known_author(author)
+        if record and expected and known_author(record.get("author")) != expected:
+            return None
+        return record
 
     def set(
         self,
@@ -64,36 +48,49 @@ class SourceCache:
         success_rate: float = 100.0,
         status: str = "healthy"
     ) -> dict:
-        """
-        Record or update verified catalog URL for a novel with health metadata.
-        """
-        clean_name = book_name.strip().replace("《", "").replace("》", "")
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        """Record a verified catalog without replacing other books' records."""
+        name = _key(book_name)
 
-        entry = {
-            "book_name": clean_name,
-            "catalog_url": catalog_url.strip(),
-            "total_chapters": total_chapters,
-            "last_chapter_title": last_chapter_title,
-            "author": author,
-            "source_name": source_name,
-            "success_rate": round(success_rate, 1),
-            "status": status,
-            "updated_at": now_str
-        }
-        self.data[clean_name] = entry
-        self.save()
-        return entry
+        def update(records):
+            previous = records.get(name, {})
+            current_author = known_author(previous.get("author"))
+            if current_author and current_author != known_author(author):
+                return previous
+            if previous.get("status") == "healthy":
+                old_count = previous.get("total_chapters", 0)
+                old_last = extract_chapter_number(previous.get("last_chapter_title", ""))[0]
+                new_last = extract_chapter_number(last_chapter_title)[0]
+                if old_count > total_chapters or (
+                    old_count == total_chapters and 0 < new_last < old_last
+                    and old_last not in SPECIAL_CHAPTERS.values()
+                ):
+                    return previous
+            entry = {
+                "book_name": name,
+                "catalog_url": catalog_url.strip(),
+                "total_chapters": total_chapters,
+                "last_chapter_title": last_chapter_title,
+                "author": author,
+                "source_name": source_name,
+                "success_rate": round(success_rate, 1),
+                "status": status,
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            }
+            records[name] = entry
+            return entry
+
+        try:
+            return self._change(update)
+        except (OSError, ConcurrentBookChange) as error:
+            # Failure to persist a cache should not discard acquired chapters.
+            warnings.warn(f"书源缓存写入失败，已保留原文件。{error}", RuntimeWarning)
+            return {}
 
     def remove(self, book_name: str) -> bool:
         """Remove a cached novel source."""
-        clean_name = book_name.strip().replace("《", "").replace("》", "")
-        if clean_name in self.data:
-            del self.data[clean_name]
-            self.save()
-            return True
-        return False
+        name = _key(book_name)
+        return self._change(lambda records: records.pop(name, None) is not None)
 
     def get_all(self) -> Dict[str, dict]:
         """Return all cached sources."""
-        return self.data
+        return self._records()

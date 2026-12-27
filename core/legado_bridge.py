@@ -8,13 +8,23 @@ Enables bidirectional synergy between NovelTracker and Legado:
 
 import hashlib
 import json
-import os
+from pathlib import Path
 import re
 import socket
 import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
-from xml.sax.saxutils import escape
+from functools import lru_cache
+from typing import List, Optional
+from xml.sax.saxutils import escape, quoteattr
+
+from core.book_document import HEADING
+from core.catalog_quality import BOOK_IN_TITLE
+from core.formatters import EpubFormatter
+from core.library_files import iter_library_files
+from core.safe_publish import capture_states, publish_outputs
 from core.versioned_download import file_version
 from core.paths import downloads_dir as default_downloads_dir
 
@@ -86,80 +96,104 @@ def get_local_ip() -> str:
     return '127.0.0.1'
 
 
+_AUTHOR = re.compile(r"^[ \t　]*作[ \t　]*者(?:[ \t　]*[：:]|[ \t　]+)([^\r\n]+)$", re.M)
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def _epub_metadata(path):
+    """Read only the package metadata. Never load the spine or chapter bodies."""
+    with zipfile.ZipFile(path) as archive:
+        with archive.open("META-INF/container.xml") as file:
+            container = ET.fromstring(file.read(256 * 1024))
+        root = container.find(".//{*}rootfile")
+        if root is None:
+            return "", False
+        author, partial = "", False
+        with archive.open(root.attrib["full-path"]) as package:
+            # Stop when metadata ends, even for a manifest with thousands of items.
+            for _, node in ET.iterparse(package):
+                if node.tag == "{http://purl.org/dc/elements/1.1/}creator" and node.text and not author:
+                    author = node.text.strip()
+                if (node.tag == "{http://purl.org/dc/elements/1.1/}description"
+                        and node.text == EpubFormatter.INCOMPLETE_DESCRIPTION):
+                    partial = True
+                if node.tag.rsplit("}", 1)[-1] == "metadata":
+                    break
+    return author, partial
+
+
+@lru_cache(maxsize=8192)
+def _metadata(path, version, inode, changed):
+    """Key only metadata by file identity. URLs must use the current request host."""
+    partial = path.stem.endswith("（未完整）")
+    if path.suffix.lower() == ".epub":
+        try:
+            author, marked = _epub_metadata(path)
+            partial = partial or marked
+        except (zipfile.BadZipFile, LookupError, ET.ParseError, RuntimeError, ValueError, zlib.error):
+            # Keep the rest of the catalog usable if one ebook lacks valid metadata.
+            author = ""
+    else:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as file:
+            head = file.read(4096)
+        first = HEADING.search(head)
+        header = head[:first.start()] if first else head
+        match = _AUTHOR.search(header)
+        author = match.group(1).strip() if match else ""
+        partial = partial or "【未完整，含暂缺章节】" in header
+    latest = path.lstat()
+    if (file_version(latest), latest.st_ino, latest.st_ctime_ns) != (version, inode, changed):
+        # A concurrent publish replaced this file during discovery. Do not cache
+        # the new author against an old URL or emit a mixed-version entry.
+        raise OSError("Book changed during metadata lookup")
+    return _INVALID_XML.sub("", author) or "未知", partial
+
+
+def _opds_entry(path, host):
+    info = path.lstat()
+    version = file_version(info)
+    author, partial = _metadata(path, version, info.st_ino, info.st_ctime_ns)
+    mtime = datetime.fromtimestamp(info.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    wrapped = BOOK_IN_TITLE.match(path.stem)
+    title = (wrapped[1] + path.stem[wrapped.end():] if wrapped else path.stem).strip()
+    mime = "application/epub+zip" if path.suffix.lower() == ".epub" else "text/plain"
+    encoded = urllib.parse.quote(path.name, safe="")
+    url = f"{host}/api/download/version/{version}/{encoded}"
+    book_id = hashlib.md5(path.name.encode("utf-8")).hexdigest()
+    label = "未完整" if partial else "本地书籍"
+    return f"""  <entry>
+    <title>{escape(title)}</title>
+    <id>urn:novel-tracker:book:{book_id}</id>
+    <author>
+      <name>{escape(author)}</name>
+    </author>
+    <updated>{mtime}</updated>
+    <summary>NovelTracker {label} ({info.st_size / (1024 * 1024):.2f} MB)</summary>
+    <link rel="http://opds-spec.org/acquisition" href={quoteattr(url)} type="{mime}"/>
+  </entry>"""
+
+
 class LegadoBridge:
     def __init__(self, downloads_dir: Optional[str] = None, client_dir: str = "client"):
         self.downloads_dir = downloads_dir or default_downloads_dir()
         self.client_dir = client_dir
 
     def generate_opds_feed(self, host_url: str) -> str:
-        """
-        Generates standard OPDS 1.2 Atom XML catalog feed for Legado 3.0.
-        """
+        """Generate the Atom feed from readable, published TXT and EPUB files."""
+        host = host_url.rstrip("/")
+        feed_url = quoteattr(f"{host}/opds")
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        books = []
+        entries = []
+        for path in sorted(iter_library_files(self.downloads_dir)):
+            if path.suffix.lower() not in (".epub", ".txt"):
+                continue
+            try:
+                entries.append(_opds_entry(path.absolute(), host))
+            except (OSError, OverflowError, ValueError):
+                # A file may be renamed or removed while the directory is scanned.
+                continue
 
-        if os.path.exists(self.downloads_dir):
-            for fname in os.listdir(self.downloads_dir):
-                if fname.lower().endswith((".epub", ".txt")):
-                    fpath = os.path.join(self.downloads_dir, fname)
-                    stat = os.stat(fpath)
-                    size_mb = stat.st_size / (1024 * 1024)
-                    mtime = datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-                    # Extract book name & format
-                    clean_name = re.sub(r'[《》]', '', os.path.splitext(fname)[0]).strip()
-                    is_epub = fname.lower().endswith(".epub")
-                    mime_type = "application/epub+zip" if is_epub else "text/plain"
-
-                    # Try to extract author
-                    author = "未知"
-                    if is_epub:
-                        try:
-                            import ebooklib
-                            from ebooklib import epub
-                            b = epub.read_epub(fpath)
-                            c = b.get_metadata('DC', 'creator')
-                            if c:
-                                author = c[0][0]
-                        except Exception:
-                            pass
-                    else:
-                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                            head = f.read(500)
-                            m = re.search(r'作\s*者[：:\s]*([^\s,，。；\n\r<]{1,15})', head)
-                            if m:
-                                author = m.group(1).strip()
-
-                    encoded_name = urllib.parse.quote(fname, safe="")
-                    version = file_version(stat)
-                    download_url = f"{host_url.rstrip('/')}/api/download/version/{version}/{encoded_name}"
-
-                    books.append({
-                        "title": clean_name,
-                        "filename": fname,
-                        "author": author,
-                        "mime": mime_type,
-                        "size_mb": f"{size_mb:.2f} MB",
-                        "updated": mtime,
-                        "download_url": download_url
-                    })
-
-        # Build Atom XML
-        xml_entries = []
-        for b in books:
-            entry = f"""  <entry>
-    <title>{escape(b['title'])}</title>
-    <id>urn:novel-tracker:book:{hashlib.md5(b['filename'].encode('utf-8')).hexdigest()}</id>
-    <author>
-      <name>{escape(b['author'])}</name>
-    </author>
-    <updated>{b['updated']}</updated>
-    <summary>NovelTracker 完整精校版 ({b['size_mb']})</summary>
-    <link rel="http://opds-spec.org/acquisition" href="{escape(b['download_url'])}" type="{b['mime']}"/>
-  </entry>"""
-            xml_entries.append(entry)
-
-        feed_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+        return f"""<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">
   <id>urn:uuid:novel-tracker-opds-catalog</id>
   <title>NovelTracker 本地私有书库 (Legado专属)</title>
@@ -167,11 +201,28 @@ class LegadoBridge:
   <author>
     <name>NovelTracker</name>
   </author>
-  <link rel="self" href="{host_url.rstrip('/')}/opds" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
-  <link rel="start" href="{host_url.rstrip('/')}/opds" type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
-{chr(10).join(xml_entries)}
+  <link rel="self" href={feed_url} type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
+  <link rel="start" href={feed_url} type="application/atom+xml;profile=opds-catalog;kind=navigation"/>
+{chr(10).join(entries)}
 </feed>"""
-        return feed_xml
+
+    def export_sources(self, destination):
+        """Only create new source lists or reuse the exact same exported content."""
+        path = Path(destination).expanduser()
+        if path.is_symlink() or path.name.casefold() in {"config.json", "watchlist.json", "source_cache.json"}:
+            raise ValueError("该路径是配置、书架、缓存或链接，请改用新的书源文件名。")
+        path = path.resolve()
+        sources = self.generate_legado_book_sources()
+        content = json.dumps(sources, ensure_ascii=False, indent=2).encode("utf-8")
+        expected = capture_states([path])
+        if expected[str(path)] is not None:
+            if (path.is_file() and path.stat().st_size == len(content)
+                    and path.read_bytes() == content):
+                return len(sources)
+            raise ValueError("目标文件已存在且内容不同，请指定新的书源文件名。")
+        with publish_outputs([path], expected=expected) as staged:
+            Path(staged[str(path)]).write_bytes(content)
+        return len(sources)
 
     def generate_legado_book_sources(self) -> List[dict]:
         """
