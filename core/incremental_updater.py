@@ -7,6 +7,7 @@ from core.chapter_workers import run_chapter_workers
 from core.book_document import Chapter, read_book, parse_document, defective, render_document
 from core._update_checks import (
     UpdateValidator, output_paths, read_for_update, render_update, serial_catalog, validate_sequence,
+    within_export_range,
 )
 from core.safe_publish import capture_states, publish_outputs
 from core.formatters import EpubFormatter
@@ -86,6 +87,7 @@ class IncrementalNovelUpdater:
             source_url, catalog = await self._catalog(title, custom_source_url, author)
         entries = serial_catalog(catalog, local, require_anchor=bool(
             catalog and not custom_source_url and not known_author(author)))
+        entries = within_export_range(file_path, entries, local)
         if not entries:
             print("❌ 未找到可按章号续更的有效目录，原文件未修改。")
             return False

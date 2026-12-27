@@ -73,7 +73,7 @@ class AutoUpdates:
         self._names = Counter(identity(b["book_name"]) for b in books)
         self._files = defaultdict(list)
         for path in iter_library_files(self.directory):
-            match = re.fullmatch(r"《([^《》]+)》", path.stem)
+            match = re.fullmatch(r"《(.+)》", path.stem)
             if match and path.suffix.lower() in (".txt", ".epub"):
                 self._files[identity(match[1])].append(path)
 

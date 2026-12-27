@@ -11,7 +11,7 @@ from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
 from core.content_fingerprint import ContentFingerprintValidator
 from core.exceptions import DataIncompleteError
-from core.parser import SPECIAL_CHAPTERS
+from core.parser import CHAPTER_NUMBER_PATTERN, SPECIAL_CHAPTERS
 from core.text_quality import compact_text, is_failure_record, is_invalid_body
 
 
@@ -24,7 +24,7 @@ _STATUS = re.compile(r"^【(?:正文导出版|未完整，含暂缺章节)】共
 # A non-numbered section would otherwise be folded into a previous chapter
 # or the TXT preface, and could disappear when that chapter is repaired.
 EXTRA_HEADING = re.compile(
-    r"^(?:第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[集卷]|"
+    rf"^(?:第\s*{CHAPTER_NUMBER_PATTERN}\s*卷(?!宗)|"
     r"(?:" + "|".join((*SPECIAL_CHAPTERS, "尾声", "序言", "附录")) +
     r")(?:$|[\s：:（(·•・—…\-【「一二三四五六七八九十\d]))"
 )
@@ -151,6 +151,29 @@ def serial_catalog(catalog, local, *, require_anchor=False):
     if skipped:
         print(f"⚠️ 已略过 {skipped} 个没有可用章号的序章、番外或附录。")
     return entries
+
+
+_RANGE = re.compile(r"（章节范围([0-9]+)-([0-9]+)）(?:（未完整）)?$")
+
+
+def within_export_range(file_path, entries, local):
+    """Export bounds are catalog positions, not printed chapter numbers."""
+    match = _RANGE.search(Path(file_path).stem)
+    if not match:
+        return entries
+    start, end = map(int, match.groups())
+    if start < 1 or end < start or any(type(row[0]) is not int for row in entries.values()):
+        raise ValueError("目录序号或原导出范围无效，原文件未修改。")
+    bounded = {n: row for n, row in entries.items() if start <= row[0] <= end}
+    # A changed index (e.g. new preface) or alternate catalog must not move
+    # the boundaries. Only interior gaps and damaged bodies may be filled.
+    if (len(bounded) != end - start + 1
+            or any(row[0] != pos for pos, row in enumerate(bounded.values(), start))
+            or not local.keys() <= bounded.keys()
+            or min(local) != min(bounded) or max(local) != max(bounded)):
+        raise ValueError("目录位置与原导出范围不一致，请重新按范围提取，原文件未修改。")
+    print(f"范围书仅修复目录第 {start} 至 {end} 项，不向范围外追加章节。")
+    return bounded
 
 
 class UpdateValidator(ContentFingerprintValidator):

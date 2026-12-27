@@ -6,13 +6,12 @@ from xml.etree import ElementTree
 from zipfile import ZipFile, BadZipFile
 
 from core._update_checks import EXTRA_HEADING, _require_text_epub
-from core.book_document import HEADING
+from core.book_document import HEADING, heading_indexes
 from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
 
 
 _FORMATS = (".txt", ".epub", ".json")
-_NUMERIC_HEADING = re.compile(r"^\d{1,5}[.、](?!\d)")
 
 
 def missing_format_warning(paths):
@@ -81,9 +80,11 @@ def _txt_metadata(path, expected_titles):
         for line in file:
             line = line.strip()
             if line and (HEADING.fullmatch(line) or EXTRA_HEADING.match(line)
-                         or _NUMERIC_HEADING.match(line) or line in expected_titles):
+                         or line in expected_titles):
                 titles.append(line)
-    return title.group(1), author.group(1) if author else "", max(int(count.group(1)), len(titles)), titles
+    declared = int(count[1])
+    titles = [titles[i] for i in heading_indexes(titles, declared)]
+    return title.group(1), author.group(1) if author else "", max(declared, len(titles)), titles
 
 
 def export_metadata(path, expected_titles=()):

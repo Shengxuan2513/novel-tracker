@@ -1,7 +1,9 @@
 """Audit local chapters and insert missing chapters before safe publication."""
 import asyncio
 import httpx
-from core._update_checks import UpdateValidator, output_paths, read_for_update, serial_catalog, validate_sequence
+from core._update_checks import (
+    UpdateValidator, output_paths, read_for_update, serial_catalog, validate_sequence, within_export_range,
+)
 from core.catalog_quality import known_author
 from core.book_document import Chapter, read_book, parse_document, defective
 from core.safe_publish import capture_states
@@ -46,6 +48,7 @@ class NovelHealthAuditor:
         selected_url, catalog = await updater._catalog(title, source_url, author)
         targets = serial_catalog(catalog, local, require_anchor=bool(
             catalog and not source_url and not known_author(author)))
+        targets = within_export_range(file_path, targets, local)
         validator = UpdateValidator(local, targets, self.min_char_threshold)
         repaired = 0
         semaphore = asyncio.Semaphore(updater.concurrency)

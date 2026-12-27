@@ -3,14 +3,35 @@ import os
 import re
 from dataclasses import dataclass
 
-from core.parser import extract_chapter_number
+from core.parser import NUMBERED_CHAPTER_PATTERN, extract_chapter_number
 from core.text_quality import is_invalid_body, visible_length
 
 
-HEADING = re.compile(
-    r"^[ \t\u3000]*(?:第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回节篇]"
-    r"|Chapter\s+\d+\b|\d{1,5}[.、]\s+\S)[^\r\n]*", re.M | re.I
-)
+# Limit spacing to the current line. A reference in running prose such as
+# “第二章里，他说过这句话。” is not the start of another chapter.
+_NUMBERED = NUMBERED_CHAPTER_PATTERN.replace(r"\s*", r"[^\S\r\n]*")
+_EXPLICIT = rf"(?:正文[ \t　]+)?{_NUMBERED}(?![里裡中][，,。；;：:])|Chapter[ \t　]*[0-9０-９]+\b"
+_NUMERIC = r"[0-9０-９]{1,5}(?:[.．](?![0-9０-９])|、)[ \t　]*\S"
+HEADING = re.compile(rf"^[ \t　]*(?:{_EXPLICIT}|{_NUMERIC})[^\r\n]*", re.M | re.I)
+_EXPLICIT_START = re.compile(_EXPLICIT, re.I)
+_NUMERIC_START = re.compile(_NUMERIC)
+_EXPORTED_COUNT = re.compile(r"^【(?:正文导出版|未完整，含暂缺章节)】共 *(\d+) *章 *$", re.M)
+
+
+def heading_indexes(titles, declared=0):
+    """Separate list items from chapter titles, keeping genuine numeric catalogs."""
+    all_indexes = range(len(titles))
+    if not any(_EXPLICIT_START.match(t) for t in titles):
+        return all_indexes
+    strong = [i for i, t in enumerate(titles) if not _NUMERIC_START.match(t)]
+    if len(strong) == len(titles) or declared > len(strong):
+        return all_indexes
+    # A mixture of numbering styles is valid when it describes a single
+    # ordered sequence. A restarted list amid regular headings is body text.
+    numbers = [extract_chapter_number(title)[0] for title in titles]
+    if all(a < b for a, b in zip(numbers, numbers[1:])):
+        return all_indexes
+    return strong
 
 
 @dataclass
@@ -30,6 +51,9 @@ def parse_document(text):
     matches = list(HEADING.finditer(text))
     if not matches:
         raise ValueError("未识别到章节标题，请检查文件格式（支持第1章、第一章、Chapter 1）。")
+    count = _EXPORTED_COUNT.search(text, 0, matches[0].start())
+    indexes = heading_indexes([m.group().strip() for m in matches], int(count[1]) if count else 0)
+    matches = [matches[i] for i in indexes]
     chapters = []
     seen = set()
     for index, match in enumerate(matches):
@@ -70,8 +94,10 @@ def read_book(file_path):
         header = text[:first.start()] if first else ""
         match = re.search(r"^[^\S\r\n]*作者(?:[^\S\r\n]*[：:]|[^\S\r\n]+)([^\r\n]+)$", header, re.M)
         author = (match.group(1).strip() if match else "") or "未知"
-    title = os.path.splitext(os.path.basename(file_path))[0].replace("《", "").replace("》", "").strip()
-    header_title = re.match(r"\s*《([^》]+)》\s*(?:\n|$)", text)
+    title = os.path.splitext(os.path.basename(file_path))[0].strip()
+    if title.startswith("《") and title.endswith("》"):
+        title = title[1:-1].strip()
+    header_title = re.match(r"\s*《([^\r\n]+)》[^\S\r\n]*(?:\n|$)", text)
     title = metadata_title or (header_title.group(1) if header_title else title)
     return title, author, text
 
