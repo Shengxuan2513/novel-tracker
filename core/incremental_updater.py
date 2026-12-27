@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 from core.book_document import Chapter, read_book, parse_document, defective, render_document
 from core._update_checks import (
-    can_replace, output_paths, read_for_update, render_update, serial_catalog, validate_sequence,
+    UpdateValidator, output_paths, read_for_update, render_update, serial_catalog, validate_sequence,
 )
 from core.safe_publish import capture_states, publish_outputs
 from core.formatters import EpubFormatter
@@ -98,6 +98,7 @@ class IncrementalNovelUpdater:
                 return False
             print("✅ 当前书源未发现需要补抓或新增的章节。")
             return True
+        validator = UpdateValidator(local, selected)
         semaphore = asyncio.Semaphore(self.concurrency)
         successful, failures = {}, []
         async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True,
@@ -107,9 +108,10 @@ class IncrementalNovelUpdater:
             async def worker():
                 for number, (index, chapter_title, url) in pending:
                     _, _, content = await self.universal_engine.fetch_single_chapter(
-                        title, index, chapter_title, url, semaphore, persist=False, client=client, book_author=author)
+                        title, index, chapter_title, url, semaphore, persist=False, client=client,
+                        book_author=author, validator=validator)
                     original = local.get(number)
-                    if can_replace(original, content):
+                    if validator.accepts(chapter_title, content):
                         successful[number] = Chapter(number, original.title if original else chapter_title, content)
                     else:
                         failures.append(number)

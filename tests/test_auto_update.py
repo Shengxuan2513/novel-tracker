@@ -135,7 +135,7 @@ def test_retry_gaps_and_tail_even_after_notification(case, missing):
     case.discover.return_value = (META, [row(1), row(2), row(3)])
 
     async def partial(name, index, title, *args, **kwargs):
-        return index, title, "" if index == missing else BODY
+        return index, title, "" if index == missing else f"新章{index}。{BODY}"
 
     case.fetch.side_effect = partial
     assert check() == 2

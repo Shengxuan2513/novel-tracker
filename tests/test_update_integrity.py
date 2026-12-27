@@ -84,7 +84,7 @@ def test_partial_update_then_repair_refreshes_status_both_ways(txt, updater):
     updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
     fetch = updater.universal_engine.fetch_single_chapter
     fetch.side_effect = lambda name, index, heading, *a, **kw: (
-        index, heading, "【暂缺】" if index == 2 else BODY)
+        index, heading, "【暂缺】" if index == 2 else f"新章{index}。{BODY}")
     assert not asyncio.run(updater.update_book(txt))
     assert "【未完整，含暂缺章节】共 2 章" in text(txt)
     fetch.side_effect = None
@@ -278,3 +278,96 @@ def test_contradictory_chapter_author_never_reaches_body_extraction(txt, mode):
     extract.assert_not_called()
     assert txt.read_bytes() == original
     assert not txt.with_suffix(".epub").exists()
+
+
+@pytest.mark.parametrize("mode", ["update", "repair"])
+def test_existing_pair_of_equal_bodies_rejects_a_third_copy(txt, updater, mode):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", BODY), (3, "第3章", BODY)])
+    before = txt.read_bytes()
+    updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
+    fetch = updater.universal_engine.fetch_single_chapter
+    fetch.return_value = (2, "第2章", BODY.replace("    ", "\n　"))
+    if mode == "repair":
+        assert repair(txt, updater) == {"repaired": 0, "remaining": 1}
+    else:
+        assert not asyncio.run(updater.update_book(txt))
+    assert txt.read_bytes() == before
+    assert not txt.with_suffix(".epub").exists()
+    assert fetch.await_args.kwargs["validator"] is not None
+    fetch.return_value = (2, "第2章", "第二天清晨。" + BODY)
+    if mode == "repair":
+        assert repair(txt, updater) == {"repaired": 1, "remaining": 0}
+    else:
+        assert asyncio.run(updater.update_book(txt))
+    assert "第二天清晨。" in text(txt)
+
+
+def test_legacy_repetition_never_overwrites_existing_chapters_or_blocks_new_ones(txt, updater, capsys):
+    TxtFormatter.export(str(txt), META, [(n, f"第{n}章", BODY) for n in range(1, 11)])
+    updater._catalog.return_value = SOURCE, [row(n) for n in range(1, 12)]
+    fetch = updater.universal_engine.fetch_single_chapter
+    fetch.return_value = (11, "第11章", "从山脚到城门。" + BODY)
+    assert asyncio.run(updater.update_book(txt))
+    fetch.assert_awaited_once()
+    assert fetch.await_args.args[1] == 11
+    chapters = parse_document(text(txt))[1]
+    assert [c.body.strip() for c in chapters[:10]] == [BODY.strip()] * 10
+    assert chapters[10].body.startswith("从山脚到城门。")
+    assert "疑似重复" in capsys.readouterr().out
+
+
+def test_mismatched_short_chapter_repair_does_not_consume_a_new_chapters_allowance(txt, updater):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", BODY), (2, "第2章", "只留下雨声。")])
+    updater._catalog.return_value = SOURCE, [row(1), row(2), row(3), row(4)]
+    fetch = updater.universal_engine.fetch_single_chapter
+
+    async def candidates(name, index, heading, *args, **kwargs):
+        return index, heading, BODY if index < 4 else "踏上山路。" + BODY
+
+    fetch.side_effect = candidates
+    assert not asyncio.run(updater.update_book(txt))
+    chapters = parse_document(text(txt))[1]
+    assert [c.number for c in chapters] == [1, 2, 3, 4]
+    assert chapters[1].body == "只留下雨声。"
+    assert chapters[3].body.startswith("踏上山路。")
+
+
+def test_validator_includes_both_old_and_new_successes(txt, updater):
+    write_pair(txt)
+    updater._catalog.return_value = SOURCE, [row(n) for n in range(1, 5)]
+    fetch = updater.universal_engine.fetch_single_chapter
+    fetch.side_effect = lambda name, index, title, *a, **kw: (
+        index, title, BODY if index < 4 else "下山。" + BODY)
+    assert not asyncio.run(updater.update_book(txt))
+    chapters = parse_document(text(txt))[1]
+    assert len(chapters) == 3
+    assert chapters[0].number == 1 and chapters[-1].number == 4
+    assert sum(c.body.strip() == BODY.strip() for c in chapters) == 2
+
+
+def test_duplicate_from_primary_retries_with_real_engine_and_safe_fallback(txt, updater):
+    TxtFormatter.export(str(txt), META, [(1, "第1章", BODY), (2, "第2章", BODY)])
+    updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
+    engine = updater.universal_engine
+    del engine.fetch_single_chapter
+    engine.router.fallback_route = AsyncMock(return_value=("镜像", "https://other.test/3"))
+    with patch("core.universal_engine.fetch_complete_chapter", new_callable=AsyncMock) as fetch, \
+            patch("core.universal_engine.asyncio.sleep", new_callable=AsyncMock):
+        fetch.side_effect = [BODY, BODY, BODY, "冬日来临。" + BODY]
+        assert asyncio.run(updater.update_book(txt))
+    assert fetch.await_count == 4
+    assert fetch.await_args.args[1] == "https://other.test/3"
+    assert "冬日来临。" in text(txt)
+
+
+def test_custom_audit_threshold_applies_to_retained_and_replacement_bodies(txt, updater):
+    short = "这里是山脚下的小路。" * 12
+    TxtFormatter.export(str(txt), META, [(1, "第1章", short), (3, "第3章", short)])
+    updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
+    fetch = updater.universal_engine.fetch_single_chapter
+    auditor = NovelHealthAuditor(min_char_threshold=80)
+    with patch("core.book_health_auditor.IncrementalNovelUpdater", return_value=updater):
+        fetch.return_value = (2, "第2章", short)
+        assert asyncio.run(auditor.repair_file(txt)) == {"repaired": 0, "remaining": 1}
+        fetch.return_value = (2, "第2章", "独立的一章。" + short)
+        assert asyncio.run(auditor.repair_file(txt)) == {"repaired": 1, "remaining": 0}

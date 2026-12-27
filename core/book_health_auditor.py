@@ -1,7 +1,7 @@
 """Audit local chapters and insert missing chapters before safe publication."""
 import asyncio
 import httpx
-from core._update_checks import can_replace, output_paths, read_for_update, serial_catalog, validate_sequence
+from core._update_checks import UpdateValidator, output_paths, read_for_update, serial_catalog, validate_sequence
 from core.catalog_quality import known_author
 from core.book_document import Chapter, read_book, parse_document, defective
 from core.safe_publish import capture_states
@@ -46,6 +46,7 @@ class NovelHealthAuditor:
         selected_url, catalog = await updater._catalog(title, source_url, author)
         targets = serial_catalog(catalog, local, require_anchor=bool(
             catalog and not source_url and not known_author(author)))
+        validator = UpdateValidator(local, targets, self.min_char_threshold)
         repaired = 0
         semaphore = asyncio.Semaphore(updater.concurrency)
         async with httpx.AsyncClient(timeout=updater.timeout, follow_redirects=True,
@@ -57,9 +58,10 @@ class NovelHealthAuditor:
                     continue
                 index, chapter_title, url = targets[number]
                 _, _, body = await updater.universal_engine.fetch_single_chapter(
-                    title, index, chapter_title, url, semaphore, persist=False, client=client, book_author=author)
+                    title, index, chapter_title, url, semaphore, persist=False, client=client,
+                    book_author=author, validator=validator)
                 original = local.get(number)
-                if can_replace(original, body, self.min_char_threshold):
+                if validator.accepts(chapter_title, body):
                     local[number] = Chapter(number, original.title if original else chapter_title, body)
                     repaired += 1
                 else:

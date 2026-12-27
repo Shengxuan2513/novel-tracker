@@ -212,7 +212,7 @@ class TestUpdateAndRepair(unittest.IsolatedAsyncioTestCase):
 
     def write(self, numbers):
         self.path.write_text("作者：测试\n\n" + "\n\n".join(
-            f"第{number}章\n\n{BODY}" for number in numbers), encoding="utf-8")
+            f"第{number}章\n\n旧稿{number}。{BODY}" for number in numbers), encoding="utf-8")
 
     def catalog(self, numbers):
         self.updater._catalog = AsyncMock(return_value=("https://books.test/catalog", [

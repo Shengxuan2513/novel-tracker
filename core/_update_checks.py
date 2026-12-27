@@ -5,9 +5,11 @@ import re
 import zipfile
 from pathlib import Path
 
-from core.book_document import HEADING, defective, parse_document, read_book, render_document
+from core.book_document import HEADING, parse_document, read_book, render_document
 from core.catalog_quality import identity, known_author
 from core.chapter_storage import chapter_identity
+from core.content_fingerprint import ContentFingerprintValidator
+from core.exceptions import DataIncompleteError
 from core.parser import SPECIAL_CHAPTERS
 from core.text_quality import compact_text, is_invalid_body
 
@@ -125,14 +127,44 @@ def serial_catalog(catalog, local, *, require_anchor=False):
     return entries
 
 
-def can_replace(previous, body, threshold=350):
-    if defective(body, threshold):
-        return False
-    if previous is None or is_invalid_body(previous.body):
+class UpdateValidator(ContentFingerprintValidator):
+    """Check candidates against retained chapters and the current batch together."""
+
+    def __init__(self, local, targets, threshold=350):
+        super().__init__(min_char_length=threshold)
+        self._originals = {}
+        repeated = []
+        for number, chapter in local.items():
+            try:
+                super().validate_and_record(chapter.title, chapter.body)
+            except DataIncompleteError:
+                # Never invalidate the whole book or choose an existing text
+                # for replacement just because a legacy copy has defects.
+                if is_invalid_body(chapter.body):
+                    continue
+                original = compact_text(chapter.body)
+                if len(original) >= threshold:
+                    repeated.append(number)
+                elif number in targets:
+                    self._originals[targets[number][1]] = original
+        if repeated:
+            print(f"⚠️ 已有 {len(repeated)} 章疑似重复，保留原文，请手动核对 {repeated[:10]}。")
+
+    def validate_and_record(self, chapter_title, text, source_url=""):
+        # Reject unrelated replacements before they consume the duplicate
+        # allowance for an actual new chapter. The engine can try another source.
+        original = self._originals.get(chapter_title)
+        if original and original not in compact_text(text):
+            raise DataIncompleteError(chapter_title, source_url, len(text or ""), "与本地短章原文不符")
+        super().validate_and_record(chapter_title, text, source_url)
+
+    def accepts(self, title, body):
+        # Validate the actual result too. Re-checking one title is idempotent.
+        try:
+            self.validate_and_record(title, body)
+        except DataIncompleteError:
+            return False
         return True
-    # A short but valid chapter is not proof of truncation. A replacement
-    # must still contain its original text, disregarding page layout.
-    return compact_text(previous.body) in compact_text(body)
 
 
 def render_update(header, chapters, title, author, source_url, complete):
