@@ -11,7 +11,8 @@ import httpx
 from bs4 import BeautifulSoup
 
 from core.heuristic_catalog import safe_decode_response
-from core.page_navigation import chapter_label, chapter_navigation
+from core.page_navigation import chapter_navigation
+from core.rule_extractor import RuleBasedExtractor
 
 
 class InputType(enum.Enum):
@@ -25,6 +26,7 @@ class InputType(enum.Enum):
 class URLClassifier:
     def __init__(self, timeout: float = 6.0):
         self.timeout = timeout
+        self.rules = RuleBasedExtractor()
         self.headers = {
             'User-Agent': (
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -72,7 +74,7 @@ class URLClassifier:
         soup = BeautifulSoup(html, "html.parser")
         labels = [a.get_text(strip=True) for a in soup.find_all("a", href=True)]
         info = {"url": url, "html": html, "page_title": soup.title.get_text(strip=True) if soup.title else ""}
-        chapter_count = sum(chapter_label(label) for label in labels)
+        chapter_count = len(self.rules.catalog_rows(soup, url, include_generic=True))
         chapter_nav = any(chapter_navigation(label) for label in labels)
         body = soup.select_one("#content, #chaptercontent, .read-content, #txtContent, .chapter-box, article")
         if chapter_nav and (body or chapter_count < 3):

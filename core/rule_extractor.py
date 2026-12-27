@@ -11,6 +11,7 @@ import urllib.parse
 from typing import Dict, List, Optional, Tuple
 from bs4 import BeautifulSoup
 from core.parser import extract_chapter_number
+from core.page_navigation import catalog_control, chapter_label
 from core.heuristic_extractor import HeuristicExtractor
 
 
@@ -26,6 +27,19 @@ def _select_body(soup, selector):
         if body is not None:
             return body
     return None
+
+
+_RELATED = re.compile(r"(?:^|[-_ ])(?:recommend(?:ed|ations?)?|related|sidebar|ranking|hotlist)(?:$|[-_ ])", re.I)
+
+
+def _peripheral(node):
+    for parent in node.parents:
+        if parent.name in ("aside", "header", "footer"):
+            return True
+        labels = [parent.get("id", ""), *parent.get("class", [])]
+        if any(_RELATED.search(value) for value in labels):
+            return True
+    return False
 
 
 class RuleBasedExtractor:
@@ -78,38 +92,61 @@ class RuleBasedExtractor:
         Extract chapter catalog using matched rule.
         Returns: [(index, title, full_url, chapter_num), ...]
         """
-        rule = self.get_rule_for_url(base_url)
-        if not rule or "catalog" not in rule:
+        return self.catalog_rows(BeautifulSoup(html, "html.parser"), base_url)
+
+    def catalog_rows(self, soup, base_url, *, include_generic=False, start_idx=1):
+        """Augment numbered links in DOM order without losing other volumes."""
+        rule = self.get_rule_for_url(base_url) or {}
+        catalog = rule.get("catalog", {})
+        selector = catalog.get("list_selector")
+        if not selector and not include_generic:
             return []
-
-        cat_rule = rule["catalog"]
-        selector = cat_rule.get("list_selector")
-        if not selector:
-            return []
-
-        soup = BeautifulSoup(html, "html.parser")
-        links = soup.select(selector)
-        if not links:
-            return []
-
-        chapters: List[Tuple[int, str, str, float]] = []
-        seen_urls = set()
-
-        for idx, a in enumerate(links, 1):
-            title = a.get_text(strip=True)
-            href = a.get(cat_rule.get("url_attr", "href"), "")
-            if not title or not href:
+        selected = {id(node) for node in soup.select(selector)} if selector else set()
+        source_host = urllib.parse.urlsplit(base_url).hostname
+        rows, nav_rows = [], []
+        seen = set()
+        for node in soup.find_all("a"):
+            matched = id(node) in selected
+            if not matched and not include_generic:
                 continue
-
-            full_url = urllib.parse.urljoin(base_url, href)
-            if full_url in seen_urls:
+            title = node.get_text(strip=True)
+            numbered = chapter_label(title)
+            if (not title or len(title) > 120 or not (numbered or matched)
+                    or catalog_control(title) or _peripheral(node)):
                 continue
+            attr = catalog.get("url_attr", "href") if matched else "href"
+            href = (node.get(attr) or "").strip()
+            if not href or href.startswith("#"):
+                continue
+            try:
+                url = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, href))[0]
+                parsed = urllib.parse.urlsplit(url)
+                if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                        or parsed.hostname != source_host or url == base_url or url in seen):
+                    continue
+            except ValueError:
+                continue
+            if not matched and node.find_parent("nav"):
+                nav_rows.append((title, url, matched, numbered))
+                continue
+            seen.add(url)
+            rows.append((title, url, matched, numbered))
 
-            num, _ = extract_chapter_number(title)
-            seen_urls.add(full_url)
-            chapters.append((idx, title, full_url, num))
+        if not rows:
+            for item in nav_rows:
+                if item[1] not in seen:
+                    rows.append(item)
+                    seen.add(item[1])
 
-        return chapters
+        # One link in a broad rule can just be the book's detail page. Use
+        # unnumbered titles only when at least two distinct rule links agree.
+        allow_plain = sum(matched for _, _, matched, _ in rows) >= 2
+        result = []
+        for title, url, matched, numbered in rows:
+            if numbered or (matched and allow_plain):
+                number, _ = extract_chapter_number(title)
+                result.append((start_idx + len(result), title, url, number))
+        return result
 
     def extract_content(self, html: str, url: str = "") -> Optional[str]:
         """

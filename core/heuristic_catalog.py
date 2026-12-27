@@ -10,7 +10,8 @@ from core.exceptions import NetworkProbeError
 from core.page_navigation import (
     chapter_label, check_origin, control_label, merge_identity, navigation_url, next_link,
 )
-from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
+from core.parser import SPECIAL_CHAPTERS
+from core.rule_extractor import RuleBasedExtractor
 
 
 def safe_decode_response(resp: httpx.Response) -> str:
@@ -47,6 +48,7 @@ class HeuristicCatalogExtractor:
 
     def __init__(self, timeout: float = 10.0):
         self.timeout = timeout
+        self.rules = RuleBasedExtractor()
         self.headers = {
             'User-Agent': (
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -121,7 +123,8 @@ class HeuristicCatalogExtractor:
 
         # A chapter or paging link can itself live under /catalog/. Only
         # infer a directory from the path if no chapter links are visible.
-        if any(chapter_label(node.get_text(strip=True)) for node in anchors):
+        if (any(chapter_label(node.get_text(strip=True)) for node in anchors)
+                or self.rules.catalog_rows(soup, current_url)):
             return None
         for node in anchors:
             href = node["href"]
@@ -145,30 +148,7 @@ class HeuristicCatalogExtractor:
         Parses all chapter links from a single catalog HTML page.
         Returns: [(index, title, full_url, chapter_num), ...]
         """
-        results = []
-        seen_urls = set()
-
-        # Sibling lists often represent separate volumes. Keeping only the
-        # largest list silently loses the others. Exclude peripheral links when
-        # the main page itself has a chapter list.
-        anchors = soup.find_all("a", href=True)
-        candidates = [node for node in anchors if chapter_label(node.get_text(strip=True))]
-        primary = [node for node in candidates if not node.find_parent(["aside", "footer", "header", "nav"])]
-        for a in primary or candidates:
-            txt = a.get_text(strip=True)
-            href = a["href"].strip()
-            if href.lower().startswith("javascript:") or href.startswith("#") or not href:
-                continue
-
-            full_url = urldefrag(urljoin(base_url, href))[0]
-            if full_url in seen_urls:
-                continue
-
-            seen_urls.add(full_url)
-            ch_num, _ = extract_chapter_number(txt)
-            results.append((len(results) + start_idx, txt, full_url, ch_num))
-
-        return results
+        return self.rules.catalog_rows(soup, base_url, include_generic=True, start_idx=start_idx)
 
     async def discover_catalog(
         self,

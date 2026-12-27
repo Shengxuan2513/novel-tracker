@@ -34,6 +34,14 @@ def chapter_navigation(text: str) -> bool:
     return bool(_CHAPTER_NAV.fullmatch(control_label(text)))
 
 
+def catalog_control(text: str) -> bool:
+    """Recognize non-chapter links included in a site's catalog container."""
+    label = control_label(text)
+    return bool(chapter_navigation(label) or _PAGE_NAV.fullmatch(label) or _PREVIOUS.fullmatch(label)
+                or re.fullmatch(r"(?:返回|查看|回到)?(?:[首末尾][页頁]|目[录錄]|章[节節]目[录錄]|全部章[节節])"
+                                r"|加入[书書]架|开始阅读|下一本|上一本|更多章[节節]|第?\d+[页頁]", label))
+
+
 def navigation_url(node, current_url: str) -> Optional[str]:
     """Disabled controls mark the end. Broken active links are not an ending."""
     if (node.get("aria-disabled") == "true" or node.has_attr("disabled")
