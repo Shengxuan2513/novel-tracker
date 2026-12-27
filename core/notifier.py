@@ -3,37 +3,91 @@ Notification module for novel updates.
 Supports Terminal Highlights, Windows Toast / System notifications, and Webhooks.
 """
 
+from copy import copy
+from html import escape
 import json
 import os
 import sys
 from typing import Optional
+from urllib.parse import quote
 from core.paths import data_dir
 import httpx
 
 
+class NotificationConfigError(ValueError):
+    """A configured channel is invalid. Never substitute another channel."""
+
+
+class NotificationDeliveryError(RuntimeError):
+    """Only public channel names and safe diagnostics may reach the CLI or Web."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        super().__init__("、".join(failures))
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("重复的配置项")
+    return fields
+
+
+def _invalid_constant(value):
+    raise ValueError("无效的 JSON 数值")
+
+
 class Notifier:
-    def __init__(self, config_path: Optional[str] = None):
+    def __init__(self, config_path: Optional[str] = None, *, lazy=False):
         if config_path is None:
             base_dir = data_dir()
             self.config_path = os.path.join(base_dir, "config.json")
         else:
             self.config_path = config_path
             
-        self.config = self.load_config()
+        self.config = None if lazy else self.load_config()
+
+    def for_check(self):
+        """Use one consistent snapshot for this check, even on a long-running Web server."""
+        if self.config is not None:
+            return self
+        snapshot = copy(self)
+        snapshot.config = self.load_config()
+        return snapshot
 
     def load_config(self) -> dict:
-        if os.path.exists(self.config_path):
+        try:
+            with open(self.config_path, "r", encoding="utf-8-sig") as file:
+                config = json.load(file, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+        except FileNotFoundError:
+            if os.path.lexists(self.config_path):
+                raise NotificationConfigError("无法读取 config.json，请检查文件链接。") from None
+            config = {}
+        except (OSError, ValueError, RecursionError):
+            raise NotificationConfigError("无法读取 config.json，请检查文件权限及 UTF-8 JSON 格式。") from None
+        if not isinstance(config, dict):
+            raise NotificationConfigError("config.json 必须是 JSON 对象。")
+        if not isinstance(config.setdefault("enable_desktop_notification", True), bool):
+            raise NotificationConfigError("config.json 中 enable_desktop_notification 必须为 true 或 false。")
+        for field in ("pushplus_token", "serverchan_sendkey", "custom_webhook_url"):
+            value = config.get(field, "")
+            if not isinstance(value, str):
+                raise NotificationConfigError(f"config.json 中 {field} 必须是字符串。")
+            value = value.strip()
+            if value == "YOUR_" + field.upper():
+                value = ""
+            if any(char.isspace() or not char.isprintable() for char in value):
+                raise NotificationConfigError(f"config.json 中 {field} 含无效字符。")
+            config[field] = value
+        if config["custom_webhook_url"]:
             try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {
-            "pushplus_token": "",
-            "serverchan_sendkey": "",
-            "custom_webhook_url": "",
-            "enable_desktop_notification": True
-        }
+                url = httpx.URL(config["custom_webhook_url"])
+                if (url.scheme not in ("http", "https") or not url.host or url.userinfo
+                        or (url.port is not None and not 0 < url.port <= 65535)):
+                    raise ValueError
+            except (ValueError, httpx.InvalidURL):
+                raise NotificationConfigError("config.json 中 custom_webhook_url 需要有效的 HTTP(S) 地址。") from None
+        return config
 
     def notify_update(
         self,
@@ -46,6 +100,8 @@ class Notifier:
         """
         Send notification through enabled channels.
         """
+        if self.config is None:
+            return self.for_check().notify_update(book_name, new_chapter, old_chapter, chapter_url, source_name)
         title = f"📖 《{book_name}》更新啦！"
         message = f"最新章节：{new_chapter}"
         if old_chapter:
@@ -69,74 +125,71 @@ class Notifier:
             print(f" 🔗 链接: {chapter_url}")
         print("=" * 55 + "\n")
 
-        # 2. Desktop Notification
-        if self.config.get("enable_desktop_notification", True):
-            self._send_desktop_notification(title, f"{new_chapter}\n来源: {source_name}")
-
-        # 3. Webhook / Push services (Async trigger or fast sync)
-        self._send_pushplus(title, message)
-        self._send_serverchan(title, message)
-        self._send_custom_webhook(title, message)
+        failures = []
+        if self.config.get("enable_desktop_notification", True) and sys.platform == "win32":
+            try:
+                self._send_desktop_notification(title, f"{new_chapter}\n来源: {source_name}")
+            except Exception:
+                failures.append("桌面通知")
+        # Try each configured channel once. HTTP exception messages and
+        # response bodies can contain credentials, so never echo either.
+        for channel, send, success in (
+            ("PushPlus", self._send_pushplus, 200),
+            ("Server酱", self._send_serverchan, 0),
+            ("Webhook", self._send_custom_webhook, None),
+        ):
+            try:
+                response = send(title, message)
+                if response is None:
+                    continue
+                if not 200 <= response.status_code < 300:
+                    failures.append(f"{channel}（HTTP {response.status_code}）")
+                elif success is not None and str(response.json().get("code")) != str(success):
+                    failures.append(f"{channel}（服务未确认）")
+            except Exception:
+                failures.append(f"{channel}（请求或响应异常）")
+        if failures:
+            raise NotificationDeliveryError(failures)
 
     def _send_desktop_notification(self, title: str, message: str) -> None:
         """Send Windows notification via PowerShell if on Windows."""
-        if sys.platform == "win32":
-            try:
-                import subprocess
-                title_literal = "'" + title.replace("'", "''") + "'"
-                message_literal = "'" + message.replace("'", "''") + "'"
-                ps_script = f"""
-                [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
-                $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
-                $textNodes = $template.GetElementsByTagName("text")
-                $textNodes.Item(0).AppendChild($template.CreateTextNode({title_literal})) > $null
-                $textNodes.Item(1).AppendChild($template.CreateTextNode({message_literal})) > $null
-                $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("NovelTracker")
-                $notification = [Windows.UI.Notifications.ToastNotification]::new($template)
-                $notifier.Show($notification)
-                """
-                subprocess.Popen(
-                    ["powershell", "-NoProfile", "-Command", ps_script],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-            except Exception:
-                pass
+        import subprocess
+        # Keep user and remote text out of the PowerShell program.
+        ps_script = """
+        $ErrorActionPreference = 'Stop'
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+        $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+        $textNodes = $template.GetElementsByTagName("text")
+        $textNodes.Item(0).AppendChild($template.CreateTextNode($env:NOVEL_TOAST_TITLE)) > $null
+        $textNodes.Item(1).AppendChild($template.CreateTextNode($env:NOVEL_TOAST_MESSAGE)) > $null
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("NovelTracker")
+        $notification = [Windows.UI.Notifications.ToastNotification]::new($template)
+        $notifier.Show($notification)
+        """
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env=dict(os.environ, NOVEL_TOAST_TITLE=title, NOVEL_TOAST_MESSAGE=message),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=5,
+        )
 
-    def _send_pushplus(self, title: str, content: str) -> None:
+    def _send_pushplus(self, title: str, content: str) -> Optional[httpx.Response]:
         token = self.config.get("pushplus_token", "").strip()
         if not token:
             return
-        try:
-            url = "http://www.pushplus.plus/send"
-            data = {
-                "token": token,
-                "title": title,
-                "content": content.replace("\n", "<br/>"),
-                "template": "html"
-            }
-            httpx.post(url, json=data, timeout=5.0)
-        except Exception as e:
-            print(f"[PushPlus] 推送失败: {e}")
+        data = {"token": token, "title": title, "content": escape(content).replace("\n", "<br/>"),
+                "template": "html"}
+        return httpx.post("https://www.pushplus.plus/send", json=data, timeout=5.0)
 
-    def _send_serverchan(self, title: str, desp: str) -> None:
+    def _send_serverchan(self, title: str, desp: str) -> Optional[httpx.Response]:
         sendkey = self.config.get("serverchan_sendkey", "").strip()
         if not sendkey:
             return
-        try:
-            url = f"https://sctapi.ftqq.com/{sendkey}.send"
-            data = {"title": title, "desp": desp}
-            httpx.post(url, data=data, timeout=5.0)
-        except Exception as e:
-            print(f"[Server酱] 推送失败: {e}")
+        url = f"https://sctapi.ftqq.com/{quote(sendkey, safe='')}.send"
+        return httpx.post(url, data={"title": title, "desp": desp}, timeout=5.0)
 
-    def _send_custom_webhook(self, title: str, content: str) -> None:
+    def _send_custom_webhook(self, title: str, content: str) -> Optional[httpx.Response]:
         url = self.config.get("custom_webhook_url", "").strip()
         if not url:
             return
-        try:
-            data = {"title": title, "text": content}
-            httpx.post(url, json=data, timeout=5.0)
-        except Exception as e:
-            print(f"[Webhook] 推送失败: {e}")
+        return httpx.post(url, json={"title": title, "text": content}, timeout=5.0)

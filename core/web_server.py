@@ -20,7 +20,7 @@ from core.catalog_quality import known_author, matches_book
 from core.library_files import iter_library_files, is_library_file
 from sources.manager import SourceManager
 from sources.matching import AmbiguousBook, progress_candidate
-from core.notifier import Notifier
+from core.notifier import NotificationConfigError, NotificationDeliveryError, Notifier
 from core.universal_engine import UniversalNovelExtractor
 from core.source_cache import SourceCache
 from core.heuristic_catalog import HeuristicCatalogExtractor
@@ -41,7 +41,7 @@ class WebApp:
         self.source_cache = SourceCache()
         self.catalog_extractor = HeuristicCatalogExtractor()
         self.official_prober = OfficialProgressProber()
-        self.notifier = Notifier()
+        self.notifier = Notifier(lazy=True)
         os.makedirs(self.output_dir, exist_ok=True)
         self.queue = ExtractionQueue(
             lambda: UniversalNovelExtractor(output_dir=self.output_dir, concurrency=12), self.output_dir)
@@ -158,8 +158,13 @@ class WebApp:
         return web.json_response({"status": "success"})
 
     async def handle_check_bookshelf(self, request: web.Request) -> web.Response:
+        try:
+            notifier = self.notifier.for_check()
+        except NotificationConfigError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=409)
         books = self.tracker.get_all()
         updates, unavailable = 0, []
+        notification_failures = []
         for book in books:
             name = book["book_name"]
             try:
@@ -177,10 +182,14 @@ class WebApp:
             if is_new:
                 updates += 1
                 # Desktop and webhook notifiers perform blocking I/O.
-                await asyncio.get_running_loop().run_in_executor(
-                    None, self.notifier.notify_update, name, progress["crawlable_chapter"],
-                    old_title, url, progress.get("crawlable_source"))
-        return web.json_response({"status": "success", "updates": updates, "unavailable": unavailable})
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, notifier.notify_update, name, progress["crawlable_chapter"],
+                        old_title, url, progress.get("crawlable_source"))
+                except NotificationDeliveryError as error:
+                    notification_failures.append({"name": name, "channels": error.failures})
+        return web.json_response({"status": "success", "updates": updates, "unavailable": unavailable,
+                                  "notification_failures": notification_failures})
 
     async def handle_list_files(self, request: web.Request) -> web.Response:
         file_list = []

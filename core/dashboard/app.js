@@ -226,6 +226,12 @@ byId('follow-form').onsubmit = event => {
 byId('check-books').onclick = event => run(event.currentTarget, async () => {
     const result = await request('/api/bookshelf/check', {});
     await loadBookshelf();
+    const failures = result.notification_failures || [];
+    const warning = byId('notification-warning');
+    warning.hidden = !failures.length;
+    const failedBooks = failures.map(item => '《' + item.name + '》' + item.channels.join('、'));
+    warning.textContent = failures.length
+        ? '进度已保存，通知未送达。' + failedBooks.join('，') + '。不会自动重发。' : '';
     showToast('发现 ' + result.updates + ' 本更新，' + result.unavailable.length + ' 本未能核实。');
 });
 

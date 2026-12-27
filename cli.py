@@ -20,7 +20,7 @@ if sys.platform.startswith("win") and hasattr(sys.stdout, "reconfigure"):
 from sources import SourceManager
 from sources.matching import AmbiguousBook, progress_candidate
 from core.tracker import NovelTracker
-from core.notifier import Notifier
+from core.notifier import NotificationDeliveryError, Notifier
 from core.downloader import NovelDownloader
 from core.extraction_jobs import result_status
 from core.universal_engine import UniversalNovelExtractor
@@ -49,8 +49,8 @@ async def cmd_search(novel_name: str):
     elapsed = time.time() - start_time
     
     if not all_results:
-        print(f"\n❌ 未能找到《{novel_name}》的最新章节信息，请检查书名是否输入正确。")
-        return
+        print(f"\n❌ 未能找到《{novel_name}》的最新章节信息，请核对书名或稍后重试。")
+        raise SystemExit(2)
 
     print(f"✅ 检索完成 (耗时 {elapsed:.2f} 秒，共获取 {len(all_results)} 条来源数据)\n")
     try:
@@ -115,10 +115,12 @@ async def cmd_follow(novel_name: str, author: str = ""):
 def cmd_unfollow(novel_name: str):
     """Remove novel from watchlist."""
     tracker = NovelTracker()
-    if tracker.remove_book(novel_name):
-        print(f"\n🗑️ 已将《{novel_name}》从追更书架移除。")
+    displayed = novel_name if novel_name.startswith("《") and novel_name.endswith("》") else f"《{novel_name}》"
+    if tracker.remove_book(novel_name, allow_brackets=True):
+        print(f"\n🗑️ 已将{displayed}从追更书架移除。")
     else:
-        print(f"\n❌ 书架中未找到《{novel_name}》。")
+        print(f"\n❌ 书架中未找到{displayed}。")
+        raise SystemExit(2)
 
 
 def cmd_list():
@@ -164,7 +166,7 @@ async def cmd_check(auto_update=False, library_dir=None):
         updates = AutoUpdates(tracker, books, library_dir)
         print(f"已启用自动续更，书库目录为 {updates.directory}")
 
-    update_count = failed = skipped = written = current = 0
+    update_count = failed = skipped = written = current = delivery_failures = 0
     for book in books:
         name = book["book_name"]
         print(f"🔎 正在检查: 《{name}》...")
@@ -192,10 +194,14 @@ async def cmd_check(auto_update=False, library_dir=None):
                 book_name=name, expected_follow_id=book.get("follow_id", ""), **progress)
             if is_new:
                 update_count += 1
-                notifier.notify_update(
-                    book_name=name, new_chapter=progress["new_chapter_title"],
-                    old_chapter=old_title, chapter_url=progress["new_chapter_url"],
-                    source_name=progress["source_name"])
+                try:
+                    notifier.notify_update(
+                        book_name=name, new_chapter=progress["new_chapter_title"],
+                        old_chapter=old_title, chapter_url=progress["new_chapter_url"],
+                        source_name=progress["source_name"])
+                except NotificationDeliveryError as error:
+                    delivery_failures += 1
+                    print(f"  ⚠️ 《{name}》进度已保存，通知未送达。失败渠道为 {error}，不会自动重发。")
             else:
                 print(f"  目录最新章节为 {progress['new_chapter_title']}")
             failed += incomplete
@@ -204,9 +210,11 @@ async def cmd_check(auto_update=False, library_dir=None):
             failed += 1
 
     print(f"\n🏁 检查完成！共发现 {update_count} 本小说有更新，{failed} 本未完成。")
+    if delivery_failures:
+        print(f"另有 {delivery_failures} 本的通知未能全部送达，请核对通知配置。")
     if updates:
         print(f"本地续更完成 {written} 本，已是最新 {current} 本，仅检查 {skipped} 本。")
-    return 2 if failed else 0
+    return 2 if failed or delivery_failures else 0
 
 
 async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: Optional[int], output: str, concurrency: int):

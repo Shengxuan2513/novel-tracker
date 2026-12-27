@@ -193,10 +193,29 @@ class NovelTracker(JsonRecordStore):
 
         return self._change(follow)
 
-    def remove_book(self, book_name: str) -> bool:
+    def remove_book(self, book_name: str, *, allow_brackets: bool = False) -> bool:
         """Unfollow a book if it is still present."""
         name = book_name.strip()
-        return self._change(lambda records: records.pop(name, None) is not None)
+
+        def bare(title):
+            if title.startswith("《") and title.endswith("》"):
+                return title[1:-1].strip()
+            return title
+
+        def remove(records):
+            selected = name
+            if allow_brackets:
+                # Resolve and remove under the same optimistic transaction.
+                target = bare(name)
+                choices = [key for key in records if target and bare(key) == target]
+                if len(choices) > 1:
+                    raise ValueError("书架中有多个书名号写法不同的同名记录，请在网页书架中核对后移除。")
+                if not choices:
+                    return False
+                selected = choices[0]
+            return records.pop(selected, None) is not None
+
+        return self._change(remove)
 
     def check_and_update(
         self,
