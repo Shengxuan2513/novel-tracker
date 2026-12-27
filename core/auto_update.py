@@ -34,6 +34,13 @@ def _verify_exports(path, name, expected, local):
             try:
                 title, author, count, original = export_metadata(candidate)
             except (ValueError, KeyError, TypeError, AttributeError) as error:
+                if candidate.suffix == ".txt" and candidate.with_suffix(".epub").is_file():
+                    raise ValueError(
+                        f"无法核实 {candidate.name} 的导出标识，原文件未修改。"
+                        "旧版从 EPUB 续更时可能遗漏 TXT 文件头。无新章时手动续更不会补写文件头。"
+                        "请先核对两个版本，将 TXT 移到书库外备份，保留同名 EPUB，"
+                        "有新章时再续更以重建 TXT。也可另选目录重新导出。"
+                    ) from error
                 raise ValueError(f"无法核实 {candidate.name} 的导出格式，请使用手动续更。") from error
             if (not matches_book({"title": title, "author": author}, name, expected)
                     or count != len(headings) or original != headings):

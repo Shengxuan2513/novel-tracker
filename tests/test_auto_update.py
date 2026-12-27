@@ -13,6 +13,7 @@ import cli
 from core.book_document import parse_document, read_book
 from core.formatters import EpubFormatter, TxtFormatter
 from core.heuristic_catalog import HeuristicCatalogExtractor
+from core.incremental_updater import IncrementalNovelUpdater
 from core.source_cache import SourceCache
 from core.tracker import NovelTracker
 from core.universal_engine import UniversalNovelExtractor
@@ -379,3 +380,28 @@ def test_failure_marker_in_prose_is_not_an_automatic_replacement(case):
     assert case.fetch.await_args.args[1] == 2
     for path in (case.txt, case.epub):
         assert quoted in read_book(path)[2]
+
+
+def test_legacy_epub_update_without_txt_header_explains_safe_recovery(case, tmp_path, capsys):
+    original_epub = write_book(case.epub)
+    # Earlier EPUB updates could write their plain-text spine without metadata.
+    case.txt.write_text("第1章\n\n" + BODY + "\n", encoding="utf8")
+    original_txt = case.txt.read_bytes()
+    assert check() == 2
+    message = capsys.readouterr().out
+    assert "无新章时手动续更不会补写文件头" in message
+    assert "书库外备份" in message and "保留同名 EPUB" in message
+    case.discover.assert_not_awaited()
+    case.notify.assert_not_called()
+    case.discover.return_value = (META, [row(1)])
+    assert asyncio.run(IncrementalNovelUpdater().update_book(case.epub, URL))
+    assert check() == 2
+    assert case.txt.read_bytes() == original_txt and case.epub.read_bytes() == original_epub
+
+    saved = tmp_path / "原始副本.txt"
+    case.txt.rename(saved)
+    case.discover.return_value = (META, [row(1), row(2)])
+    assert check() == 0
+    assert saved.read_bytes() == original_txt
+    assert case.txt.read_text(encoding="utf8").startswith("《山路》\n作者：小雨\n【正文导出版】共 2 章")
+    assert chapter_numbers(case.txt) == chapter_numbers(case.epub) == [1, 2]
