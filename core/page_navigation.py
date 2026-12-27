@@ -1,0 +1,104 @@
+"""Chapter labels, explicit navigation controls and page identity checks."""
+
+import re
+from typing import Optional
+from urllib.parse import urldefrag, urljoin, urlsplit
+
+from core.catalog_quality import identity, known_author
+from core.exceptions import NetworkProbeError
+
+
+_CHAPTER = re.compile(
+    r"第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回集卷篇]"
+    r"|Chapter\s*\d+|^\d+(?:[.、]|\s+)"
+    r"|^(?:序章|楔子|引子|前言|尾声|番外|终章|大结局|完本感言|完结感言|后记)", re.I
+)
+_CHAPTER_NAV = re.compile(r"([上下])一?章(?:[：:].*)?")
+_PAGE_NAV = re.compile(r"(?:下一?页|后一页|nextpage|next)", re.I)
+
+
+def chapter_label(text: str) -> bool:
+    """Match a candidate chapter link, including numeric and special titles."""
+    return bool(text and len(text) <= 60 and _CHAPTER.search(text) and not chapter_navigation(text))
+
+
+def control_label(text: str) -> str:
+    return re.sub(r"\s+", "", text).strip("【】[]<>«»‹›→←《》")
+
+
+def chapter_navigation(text: str) -> bool:
+    return bool(_CHAPTER_NAV.fullmatch(control_label(text)))
+
+
+def navigation_url(node, current_url: str) -> Optional[str]:
+    """Disabled controls mark the end. Broken active links are not an ending."""
+    if (node.get("aria-disabled") == "true" or node.has_attr("disabled")
+            or "disabled" in node.get("class", [])):
+        return None
+    href = node.get("href", "").strip()
+    try:
+        target = urldefrag(urljoin(current_url, href))[0]
+        parsed = urlsplit(target)
+    except ValueError as error:
+        raise NetworkProbeError("后续页面链接格式无效。") from error
+    if (not href or href.startswith("#") or not parsed.hostname
+            or parsed.scheme not in ("http", "https")):
+        raise NetworkProbeError("后续页面缺少有效链接，无法确认完整性。")
+    return target
+
+
+def check_origin(initial: str, target: str) -> None:
+    if urlsplit(initial).hostname != urlsplit(target).hostname:
+        raise NetworkProbeError("后续页面指向其他站点，已停止获取。")
+
+
+def next_link(soup, current_url: str, kind: str) -> Optional[str]:
+    """Distinguish the next catalog page, continuation page and next chapter."""
+    for node in soup.find_all(["a", "link"]):
+        label = control_label(node.get("aria-label") or node.get_text(strip=True))
+        if kind == "chapter":
+            match = _CHAPTER_NAV.fullmatch(label)
+            if not match or match[1] != "下":
+                continue
+        elif kind == "page" and label.lower() == "next":
+            continue
+        elif not _PAGE_NAV.fullmatch(label):
+            # A generic rel=next in a reader can point to the next *chapter*.
+            if kind != "catalog" or "next" not in node.get("rel", []):
+                continue
+            if chapter_navigation(label) or chapter_label(label):
+                continue
+        target = navigation_url(node, current_url)
+        if target:
+            check_origin(current_url, target)
+            return target
+    return None
+
+
+def chapter_identity(soup) -> dict:
+    """Use only book-specific evidence. An h1 usually names the chapter."""
+    result = {}
+    for key, pattern in (("title", r"^og:(?:novel:)?book_name$"),
+                         ("author", r"^og:(?:novel:)?author$")):
+        node = soup.find("meta", property=re.compile(pattern, re.I), content=True)
+        if node:
+            result[key] = node["content"].strip()
+    if not result.get("title") and soup.title:
+        found = re.search(r"《([^》]+)》", soup.title.get_text(strip=True))
+        if found:
+            result["title"] = found[1]
+    return result
+
+
+def merge_identity(expected: dict, page: dict) -> None:
+    """Reject contradictory metadata, allowing a page to omit unknown fields."""
+    additions = {}
+    for field, normalize, label in (("title", identity, "书名"), ("author", known_author, "作者")):
+        previous, candidate = normalize(expected.get(field)), normalize(page.get(field))
+        if not candidate or candidate in ("未知小说", "未命名小说"):
+            continue
+        if previous and previous not in ("未知小说", "未命名小说") and previous != candidate:
+            raise NetworkProbeError(f"后续页面的{label}与当前书籍不一致，已停止获取。")
+        if not previous or previous in ("未知小说", "未命名小说"):
+            additions[field] = page[field]
+    expected.update(additions)
