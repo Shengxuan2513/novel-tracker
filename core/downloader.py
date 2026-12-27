@@ -69,7 +69,7 @@ class NovelDownloader:
             try:
                 clean_body = await fetch_complete_chapter(
                     client, chapter.url, chapter.title, self.extractor,
-                    min_chars=self.pipeline.min_char_length)
+                    min_chars=self.pipeline.min_char_length, expected_book={"title": novel_name})
                 self.pipeline.validator.validate_and_record(chapter.title, clean_body, chapter.url)
             except (DataIncompleteError, Exception):
                 clean_body = None
@@ -83,7 +83,7 @@ class NovelDownloader:
                     )
                     clean_body = await fetch_complete_chapter(
                         client, fallback_url, chapter.title, self.extractor,
-                        min_chars=self.pipeline.min_char_length)
+                        min_chars=self.pipeline.min_char_length, expected_book={"title": novel_name})
                     self.pipeline.validator.validate_and_record(chapter.title, clean_body, fallback_url)
                     source_info = f"降级回源 ({fallback_url[:30]}...)"
                 except SourceExhaustedError:

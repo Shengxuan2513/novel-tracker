@@ -193,7 +193,8 @@ class UniversalNovelExtractor:
                 _, title, url, _ = chap_list[position]
                 try:
                     body = await fetch_complete_chapter(
-                        client, url, title, self.extractor, min_chars=self.pipeline.min_char_length)
+                        client, url, title, self.extractor, min_chars=self.pipeline.min_char_length,
+                        expected_book={"title": novel_name})
                     if not is_invalid_body(body) and visible_length(body) >= self.pipeline.min_char_length:
                         return re.sub(r"\s+", "", body)
                 except Exception:
@@ -269,12 +270,14 @@ class UniversalNovelExtractor:
             c = client or httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True)
             try:
                 content = None
+                expected_title = "" if novel_name.startswith(("http://", "https://")) else novel_name
                 source = chap_url
                 for attempt in range(3):
                     try:
                         content = await fetch_complete_chapter(
                             c, chap_url, chap_title, self.extractor,
-                            min_chars=self.pipeline.min_char_length)
+                            min_chars=self.pipeline.min_char_length,
+                            expected_book={"title": expected_title, "author": book_author})
                         self.pipeline.validator.validate_and_record(chap_title, content, chap_url)
                         break
                     except Exception:
@@ -289,7 +292,8 @@ class UniversalNovelExtractor:
                             # First-page text alone is not proof of completeness.
                             content = await fetch_complete_chapter(
                                 c, fallback_url, chap_title, self.extractor,
-                                min_chars=self.pipeline.min_char_length)
+                                min_chars=self.pipeline.min_char_length,
+                                expected_book={"title": expected_title, "author": book_author})
                             self.pipeline.validator.validate_and_record(chap_title, content, fallback_url)
                             source = fallback_url
                     except Exception:
