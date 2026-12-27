@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from zipfile import BadZipFile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -39,7 +40,9 @@ def html(number, text=BODY, next_url=None):
 class TestPublication(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
+        # Windows runners may supply an 8.3 alias such as RUNNER~1. Publication
+        # stages are keyed by resolved targets, including in the rollback mock.
+        self.root = Path(self.directory.name).resolve()
 
     def tearDown(self):
         self.directory.cleanup()
@@ -84,7 +87,7 @@ class TestPublication(unittest.TestCase):
     def test_invalid_epub_preserves_previous_file(self):
         path = self.root / "book.epub"
         path.write_bytes(b"original")
-        with self.assertRaises(Exception):
+        with self.assertRaises(BadZipFile):
             with publish_outputs([path]) as staged:
                 Path(staged[str(path)]).write_bytes(b"not a zip")
         self.assertEqual(path.read_bytes(), b"original")
