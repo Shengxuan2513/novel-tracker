@@ -6,9 +6,19 @@ from setuptools.command.build_py import build_py
 class BuildDashboard(build_py):
     """Bundle the same userscript that source checkouts serve from scripts/."""
 
+    relay = Path("scripts/novel_relay.user.js")
+
+    def get_output_mapping(self):
+        # Editable builds link to the source instead of populating build_lib.
+        mapping = super().get_output_mapping()
+        target = Path(self.build_lib) / "core" / "dashboard" / self.relay.name
+        mapping[str(target)] = str(self.relay)
+        return mapping
+
     def run(self):
         super().run()
-        self.copy_file("scripts/novel_relay.user.js", str(Path(self.build_lib) / "core" / "dashboard"))
+        if not self.editable_mode:
+            self.copy_file(str(self.relay), str(Path(self.build_lib) / "core" / "dashboard"))
 
 
 with (Path(__file__).parent / "README.md").open("r", encoding="utf-8") as fh:
