@@ -9,7 +9,7 @@ from urllib.parse import urldefrag, urljoin
 import httpx
 from bs4 import BeautifulSoup
 
-from core.heuristic_extractor import HeuristicExtractor
+from core.rule_extractor import DualTrackExtractor
 from core.pipeline import RegexCleaningPipeline
 from core.heuristic_catalog import safe_decode_response
 from core.chapter_fetcher import fetch_complete_chapter
@@ -21,7 +21,7 @@ from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
 class ChainedChapterCrawler:
     def __init__(self, timeout: float = 10.0, min_char_length: int = 300):
         self.timeout = timeout
-        self.extractor = HeuristicExtractor()
+        self.extractor = DualTrackExtractor()
         self.pipeline = RegexCleaningPipeline(min_char_length=min_char_length)
         self.headers = {
             'User-Agent': (

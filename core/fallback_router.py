@@ -18,7 +18,7 @@ from core.chapter_storage import chapter_identity as heading_identity
 from core.content_fingerprint import ContentFingerprintValidator
 from core.exceptions import SourceExhaustedError
 from core.heuristic_catalog import safe_decode_response
-from core.heuristic_extractor import HeuristicExtractor
+from core.rule_extractor import DualTrackExtractor
 from core.page_navigation import chapter_identity as page_identity
 from core.parser import SPECIAL_CHAPTERS
 
@@ -130,7 +130,7 @@ class FallbackRouter:
     """
     def __init__(self, timeout: float = 8.0, min_char_length: int = 350):
         self.timeout = timeout
-        self.extractor = HeuristicExtractor()
+        self.extractor = DualTrackExtractor()
         self.min_char_length = min_char_length
         self.headers = {
             'User-Agent': (

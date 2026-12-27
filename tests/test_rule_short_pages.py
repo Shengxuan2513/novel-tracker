@@ -6,8 +6,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from core.chain_crawler import ChainedChapterCrawler
 from core.chapter_fetcher import fetch_complete_chapter
+from core.downloader import NovelDownloader
 from core.exceptions import DataIncompleteError
+from core.fallback_router import FallbackRouter
 from core.rule_extractor import DualTrackExtractor
 from core.universal_engine import UniversalNovelExtractor
 
@@ -65,7 +68,8 @@ def test_sidebar_cannot_complete_a_short_or_unavailable_chapter(first, last):
         asyncio.run(read())
 
 
-def test_short_last_page_survives_export_and_cached_reexport(tmp_path, monkeypatch):
+@pytest.fixture
+def book(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVEL_TRACKER_DATA_DIR", str(tmp_path))
     pages = {
         "/book/7/": (f'<h1>山路</h1><p>作者：小雨</p><dl id="list">'
@@ -81,6 +85,11 @@ def test_short_last_page_survives_export_and_cached_reexport(tmp_path, monkeypat
 
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(serve), **kw))
+    return pages, requests
+
+
+def test_short_last_page_survives_export_and_cached_reexport(book):
+    pages, requests = book
     engine = UniversalNovelExtractor()
     engine.router.fallback_route = AsyncMock(return_value=(None, None))
     for _ in range(2):
@@ -96,3 +105,25 @@ def test_short_last_page_survives_export_and_cached_reexport(tmp_path, monkeypat
         assert row["content"].split() == [FIRST, ENDING]
     assert requests == [*pages, "/book/7/"]
     engine.router.fallback_route.assert_not_awaited()
+
+
+@pytest.mark.parametrize("entry", ["chain", "download", "mirror"])
+def test_all_readers_remove_rule_specific_promotions_on_short_last_page(book, entry):
+    pages, _ = book
+    start = CATALOG + "1.html"
+    pages["/book/7/1.html"] = '<meta property="og:novel:book_name" content="山路">' + pages["/book/7/1.html"]
+    pages["/book/7/1_2.html"] = page(f'{ENDING}<span class="readinline">{PROMO}</span>', subtitle="（2/2）")
+    if entry == "chain":
+        _, chapters = asyncio.run(ChainedChapterCrawler().crawl_chain(start))
+        text = chapters[0][2]
+    elif entry == "download":
+        downloader = NovelDownloader(min_char_length=400)
+        downloader.router.search_candidates = AsyncMock(return_value=[])
+        text = Path(asyncio.run(downloader.download_novel("山路", CATALOG))).read_text(encoding="utf-8")
+        downloader.router.search_candidates.assert_not_awaited()
+    else:
+        router = FallbackRouter()
+        router.search_candidates = AsyncMock(return_value=[start])
+        text, _ = asyncio.run(router.fallback_route("山路", TITLE))
+    assert "海岛" not in text
+    assert text.count(FIRST) == 1 and text.rstrip().endswith(ENDING)

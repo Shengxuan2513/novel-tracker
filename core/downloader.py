@@ -1,6 +1,5 @@
 """
-Novel Downloader with Multi-Source Fallback Routing and Heuristic Content Extraction.
-Orchestrates MasterProbe, FallbackRouter, HeuristicExtractor, and RegexCleaningPipeline.
+Novel downloader with shared site rules, heuristic extraction and fallback routing.
 """
 
 import asyncio
@@ -10,7 +9,7 @@ import httpx
 
 from core.exceptions import SourceExhaustedError
 from core.content_fingerprint import ContentFingerprintValidator
-from core.heuristic_extractor import HeuristicExtractor
+from core.rule_extractor import DualTrackExtractor
 from core.pipeline import RegexCleaningPipeline
 from core.fallback_router import FallbackRouter
 from core.probe import MasterProbe, ChapterMetadata
@@ -38,7 +37,7 @@ class NovelDownloader:
         self.concurrency = concurrency
         self.timeout = timeout
         self.probe = MasterProbe(timeout=timeout)
-        self.extractor = HeuristicExtractor()
+        self.extractor = DualTrackExtractor()
         self.pipeline = RegexCleaningPipeline(min_char_length=min_char_length)
         self.router = FallbackRouter(timeout=timeout, min_char_length=min_char_length)
         self.headers = {
