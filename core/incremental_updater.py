@@ -12,7 +12,8 @@ from core.catalog_quality import identity, known_author
 from core.universal_engine import UniversalNovelExtractor
 
 
-def save_book(file_path, header, chapters, title, author, source_url, expected, *, complete=True):
+def save_book(file_path, header, chapters, title, author, source_url, expected, *,
+              complete=True, guard=None):
     paths = output_paths(file_path)
     validate_sequence(chapter.number for chapter in chapters)
     text = render_update(header, chapters, title, author, source_url, complete)
@@ -24,6 +25,8 @@ def save_book(file_path, header, chapters, title, author, source_url, expected, 
             [(index, chapter.title, chapter.body) for index, chapter in enumerate(chapters, 1)],
             source_url,
         )
+        if guard:
+            guard(title, author)
     return paths
 
 
@@ -67,12 +70,18 @@ class IncrementalNovelUpdater:
             title, author if known_author(author) else "", log)
         return source, chapters
 
-    async def update_book(self, file_path, custom_source_url=None):
+    async def update_book(self, file_path, custom_source_url=None, *, guard=None, catalog_provider=None):
+        """Optional shelf checks run before the first request and after staging exports."""
         expected = capture_states(output_paths(file_path))
         title, author, header, chapters = read_for_update(file_path)
+        if guard:
+            guard(title, author)
         local = {chapter.number: chapter for chapter in chapters}
         first = min(local)
-        source_url, catalog = await self._catalog(title, custom_source_url, author)
+        if catalog_provider:
+            source_url, catalog = await catalog_provider(title, author, local)
+        else:
+            source_url, catalog = await self._catalog(title, custom_source_url, author)
         entries = serial_catalog(catalog, local, require_anchor=bool(
             catalog and not custom_source_url and not known_author(author)))
         if not entries:
@@ -122,7 +131,8 @@ class IncrementalNovelUpdater:
         missing = [number for number in range(first, max(local) + 1) if number not in local]
         remaining = sorted(set(failures + missing)
                            | {number for number, chapter in local.items() if defective(chapter.body)})
-        save_book(file_path, header, merged, title, author, source_url, expected, complete=not remaining)
+        save_book(file_path, header, merged, title, author, source_url, expected,
+                  complete=not remaining, guard=guard)
         if remaining:
             print(f"⚠️ 部分完成：保存 {len(successful)} 章，仍缺失或不完整 {remaining}；下次续更会重试。")
             return False

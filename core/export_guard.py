@@ -89,7 +89,9 @@ def _txt_metadata(path, expected_titles):
     return title.group(1), author.group(1) if author else "", max(int(count.group(1)), len(titles)), titles
 
 
-def _metadata(path, expected_titles):
+def export_metadata(path, expected_titles=()):
+    """Return title, author, declared/observed size and headings of a dedicated export."""
+    path = Path(path)
     if path.suffix.lower() == ".epub":
         return _epub_metadata(path)
     if path.suffix.lower() == ".json":
@@ -116,7 +118,7 @@ def check_existing_exports(paths, title, author, count, chapter_titles=None):
         if not path.exists():
             continue
         try:
-            old_title, old_author, old_count, old_titles = _metadata(path, expected_titles)
+            old_title, old_author, old_count, old_titles = export_metadata(path, expected_titles)
             same_book = (identity(title) == identity(old_title) and
                          (not known_author(old_author) or known_author(author) == known_author(old_author)))
             if incoming is not None and (

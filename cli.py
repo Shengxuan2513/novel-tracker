@@ -23,7 +23,7 @@ from core.notifier import Notifier
 from core.downloader import NovelDownloader
 from core.universal_engine import UniversalNovelExtractor
 from core.paths import downloads_dir
-from core.catalog_quality import known_author
+from core.catalog_quality import known_author, matches_book
 from core.service_process import find_pid_by_port, stop_service
 
 
@@ -74,11 +74,17 @@ async def cmd_search(novel_name: str):
         print("-" * 68 + "\n")
 
 
-async def cmd_follow(novel_name: str):
+async def cmd_follow(novel_name: str, author: str = ""):
     """Search for novel and add it to watchlist."""
+    if author and not known_author(author):
+        raise ValueError("请提供可核实的作者名。")
     print(f"\n➕ 正在检索并关注小说：《{novel_name}》...")
     manager = SourceManager()
     best, all_res = await manager.search_novel(novel_name)
+    if author:
+        candidates = [result for result in all_res if matches_book(
+            {"title": result.book_name, "author": result.author}, novel_name, author)]
+        best = max(candidates, key=lambda result: result.latest_chapter_num, default=None)
     
     tracker = NovelTracker()
     if best:
@@ -93,7 +99,7 @@ async def cmd_follow(novel_name: str):
         print(f"🎉 关注成功！已将《{novel_name}》加入追更书架。")
         print(f"   当前记录章节: {best.latest_chapter_title} (来源: {best.source_name})")
     else:
-        tracker.add_book(book_name=novel_name)
+        tracker.add_book(book_name=novel_name, author=author)
         print(f"⚠️ 暂未搜索到即时章节，已将《{novel_name}》加入书架，后续将自动监控。")
 
 
@@ -132,53 +138,69 @@ def cmd_list():
     print("=" * 72 + "\n")
 
 
-async def cmd_check():
-    """Check updates for all followed books."""
+async def cmd_check(auto_update=False, library_dir=None):
+    """Check a shelf snapshot. A failed book should never stop the next one."""
     tracker = NovelTracker()
     notifier = Notifier()
     books = tracker.get_all()
-    
     if not books:
         print("\n书架中暂无追更小说，请先使用 `python cli.py follow <书名>` 添加。\n")
-        return
+        return 0
 
     print(f"\n⚡ 开始检查书架更新 (共 {len(books)} 本小说)...")
     manager = SourceManager()
-    
-    update_count = 0
-    for b in books:
-        name = b["book_name"]
+    updates = None
+    if auto_update:
+        from core.auto_update import AutoUpdates
+        updates = AutoUpdates(tracker, books, library_dir)
+        print(f"已启用自动续更，书库目录为 {updates.directory}")
+
+    update_count = failed = skipped = written = current = 0
+    for book in books:
+        name = book["book_name"]
         print(f"🔎 正在检查: 《{name}》...")
-        best, _ = await manager.search_novel(name)
-        if best:
-            expected = known_author(b.get("author"))
-            found = known_author(best.author)
-            if expected and found and expected != found:
-                print("  ⚠️ 搜索结果作者与书架不符，已跳过。")
-                continue
+        try:
+            result = await updates.sync(book) if updates else None
+            incomplete = False
+            if result is not None:
+                progress, status = result
+                incomplete = status == "incomplete"
+                written += status == "updated"
+                current += status == "current"
+            else:
+                if updates:
+                    print("  未找到专用 TXT 或 EPUB，本轮仅检查更新。")
+                    skipped += 1
+                best, _ = await manager.search_novel(name)
+                if not best:
+                    raise ValueError("本次未检索到数据。")
+                expected = known_author(book.get("author"))
+                found = known_author(best.author)
+                if expected and found and expected != found:
+                    raise ValueError("搜索结果作者与书架不符，已跳过。")
+                progress = dict(new_chapter_title=best.latest_chapter_title,
+                                new_chapter_num=best.latest_chapter_num,
+                                new_chapter_url=best.latest_chapter_url,
+                                source_name=best.source_name)
             is_new, old_title = tracker.check_and_update(
-                book_name=name,
-                expected_follow_id=b.get("follow_id", ""),
-                new_chapter_title=best.latest_chapter_title,
-                new_chapter_num=best.latest_chapter_num,
-                new_chapter_url=best.latest_chapter_url,
-                source_name=best.source_name
-            )
+                book_name=name, expected_follow_id=book.get("follow_id", ""), **progress)
             if is_new:
                 update_count += 1
                 notifier.notify_update(
-                    book_name=name,
-                    new_chapter=best.latest_chapter_title,
-                    old_chapter=old_title,
-                    chapter_url=best.latest_chapter_url,
-                    source_name=best.source_name
-                )
+                    book_name=name, new_chapter=progress["new_chapter_title"],
+                    old_chapter=old_title, chapter_url=progress["new_chapter_url"],
+                    source_name=progress["source_name"])
             else:
-                print(f"  ✓ 《{name}》暂无更新 (当前: {best.latest_chapter_title})")
-        else:
-            print(f"  ⚠️ 《{name}》本次未检索到新数据")
+                print(f"  目录最新章节为 {progress['new_chapter_title']}")
+            failed += incomplete
+        except Exception as error:
+            print(f"  ⚠️ 《{name}》检查未完成：{error}")
+            failed += 1
 
-    print(f"\n🏁 检查完成！共发现 {update_count} 本小说有更新。\n")
+    print(f"\n🏁 检查完成！共发现 {update_count} 本小说有更新，{failed} 本未完成。")
+    if updates:
+        print(f"本地续更完成 {written} 本，已是最新 {current} 本，仅检查 {skipped} 本。")
+    return 2 if failed else 0
 
 
 async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: Optional[int], output: str, concurrency: int):
@@ -244,7 +266,7 @@ async def cmd_audit(file_path: str, fix: bool, source: Optional[str], threshold:
             print("✅ 全书 100% 完整，无任何断章、残缺或污染！")
 
 
-async def cmd_monitor(interval_minutes: int):
+async def cmd_monitor(interval_minutes: int, auto_update=False, library_dir=None):
     """Run continuous monitoring loop."""
     print(f"\n🔄 进入自动后台监控模式，每 {interval_minutes} 分钟检查一次更新...")
     print("按 Ctrl+C 可随时退出监控。\n")
@@ -252,7 +274,8 @@ async def cmd_monitor(interval_minutes: int):
     while True:
         try:
             print(f"\n⏰ [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 触发定时更新检测...")
-            await cmd_check()
+            if await cmd_check(auto_update=auto_update, library_dir=library_dir):
+                print("部分书籍未完成，下轮继续重试。")
             print(f"💤 休眠等待下次检查 ({interval_minutes} 分钟后)...")
             await asyncio.sleep(interval_minutes * 60)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -301,13 +324,13 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
     print(f"   URL: {sources_url}")
     print("   操作: 打开阅读 App -> 我的 -> 书源管理 -> 右上角菜单 -> 网络导入")
     print("-" * 65)
-    print("3. [Legado 3.26 arm64 官方安装包]")
+    print("3. [Legado 3.26 arm64 安装包]")
     print(f"   手机下载: {apk_url}")
     if os.path.exists(local_apk):
         size_mb = os.path.getsize(local_apk) / (1024 * 1024)
         print(f"   本地文件: {local_apk} ({size_mb:.2f} MB)")
     else:
-        print("   本地文件: 尚未就绪 (访问链接将自动重定向至官方发布源)")
+        print("   本地文件: 尚未就绪 (访问链接将重定向至第三方 GitHub Release)")
     print("=" * 65)
 
     if export_sources is not None:
@@ -327,7 +350,11 @@ def cmd_legado(export_sources: Optional[str] = None, port: int = 5000, info_only
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/legado/info")
         with urllib.request.urlopen(req, timeout=0.8) as resp:
             if resp.status == 200:
-                is_running = json.load(resp).get("service") == "novel-tracker"
+                info = json.load(resp)
+                is_running = info.get("service") == "novel-tracker"
+                if is_running and info.get("lan_enabled") is False:
+                    print("当前端口仅允许本机访问。请停止原服务，或用 legado --port 指定其他端口。")
+                    raise SystemExit(1)
     except Exception:
         pass
 
@@ -380,6 +407,7 @@ def main():
     # follow
     p_follow = subparsers.add_parser("follow", help="将小说添加到追更书架")
     p_follow.add_argument("name", type=str, help="小说名称")
+    p_follow.add_argument("--author", default="", help="指定作者，防止同名书混淆")
 
     # unfollow
     p_unfollow = subparsers.add_parser("unfollow", help="从追更书架移除小说")
@@ -389,7 +417,7 @@ def main():
     subparsers.add_parser("list", help="查看追更书架中的所有小说")
 
     # check
-    subparsers.add_parser("check", help="立即检查书架所有小说的更新状态")
+    p_check = subparsers.add_parser("check", allow_abbrev=False, help="立即检查书架所有小说的更新状态")
 
     # download
     p_download = subparsers.add_parser("download", help="下载小说章节到本地 TXT 文件")
@@ -430,12 +458,12 @@ def main():
 
     # web (Web Dashboard GUI)
     p_web = subparsers.add_parser("web", help="启动可视化 Web 控制台界面（一键提取、书架管理与文件下载）")
-    p_web.add_argument("--host", type=str, default="0.0.0.0", help="Web 监听主机地址，默认 0.0.0.0 (支持局域网移动设备访问)")
+    p_web.add_argument("--host", type=str, default="127.0.0.1", help="默认只监听本机。可信局域网共享可指定 0.0.0.0")
     p_web.add_argument("--port", type=port_number, default=5000, help="Web 监听端口，默认 5000")
     p_web.add_argument("--no-open", action="store_true", help="不自动打开默认浏览器")
 
     # monitor
-    p_monitor = subparsers.add_parser("monitor", help="启动持续监控模式")
+    p_monitor = subparsers.add_parser("monitor", allow_abbrev=False, help="启动持续监控模式")
     p_monitor.add_argument("-i", "--interval", type=positive_int, default=15, help="检查间隔（分钟），默认 15 分钟")
 
     # legado (Legado 3.0 Integration)
@@ -446,7 +474,19 @@ def main():
     p_legado.add_argument("--stop", action="store_true", help="停止当前运行中的后台服务进程")
     p_legado.add_argument("--restart", action="store_true", help="重启服务并在前台窗口保持运行与输出日志")
 
+    for command in (p_check, p_monitor):
+        command.add_argument("--auto-update", action="store_true",
+                             help="续更书库内已有的《书名》.txt / .epub，默认仅提醒")
+        command.add_argument("--library-dir", metavar="DIR",
+                             help="配合 --auto-update 选择已有专用书库，默认使用 downloads")
+
     args = parser.parse_args()
+    if args.command in ("check", "monitor") and args.library_dir is not None:
+        if not args.auto_update:
+            parser.error("--library-dir 需要同时指定 --auto-update")
+        args.library_dir = os.path.expanduser(args.library_dir)
+        if not os.path.isdir(args.library_dir):
+            parser.error("--library-dir 必须是已有目录")
 
     if not args.command:
         print_banner()
@@ -457,13 +497,15 @@ def main():
         if args.command == "search":
             asyncio.run(cmd_search(args.name))
         elif args.command == "follow":
-            asyncio.run(cmd_follow(args.name))
+            asyncio.run(cmd_follow(args.name, args.author))
         elif args.command == "unfollow":
             cmd_unfollow(args.name)
         elif args.command == "list":
             cmd_list()
         elif args.command == "check":
-            asyncio.run(cmd_check())
+            status = asyncio.run(cmd_check(args.auto_update, args.library_dir))
+            if status:
+                raise SystemExit(status)
         elif args.command == "download":
             asyncio.run(cmd_download(args.name, args.url, args.start, args.limit, args.output, args.concurrency))
         elif args.command == "extract":
@@ -483,7 +525,7 @@ def main():
         elif args.command in ("legado", "reader"):
             cmd_legado(args.export_sources, args.port, args.info, args.stop, args.restart)
         elif args.command == "monitor":
-            asyncio.run(cmd_monitor(args.interval))
+            asyncio.run(cmd_monitor(args.interval, args.auto_update, args.library_dir))
     except Exception as error:
         print(f"❌ 操作未完成：{error}")
         raise SystemExit(1)
