@@ -4,17 +4,43 @@ Dispatches queries across multi-engine SERP adapters (Baidu, Sogou, Bing, DuckDu
 with domain scoring to guarantee high-reliability full chapter extraction.
 """
 
-import asyncio
-import os
+from contextlib import AsyncExitStack
+import logging
 import re
 import urllib.parse
-from typing import List, Optional, Tuple, Dict
+from typing import List, Tuple
 import httpx
 from bs4 import BeautifulSoup
 
-from core.exceptions import DataIncompleteError, SourceExhaustedError
+from core.catalog_quality import identity, matches_book
+from core.chapter_fetcher import fetch_complete_chapter
+from core.chapter_storage import chapter_identity as heading_identity
+from core.content_fingerprint import ContentFingerprintValidator
+from core.exceptions import SourceExhaustedError
+from core.heuristic_catalog import safe_decode_response
 from core.heuristic_extractor import HeuristicExtractor
-from core.pipeline import RegexCleaningPipeline
+from core.page_navigation import chapter_identity as page_identity
+from core.parser import SPECIAL_CHAPTERS
+
+
+_LOG = logging.getLogger(__name__)
+
+
+def _matches_chapter(soup, book, author, title):
+    """Search links lack catalog provenance, so require positive identity evidence."""
+    if not matches_book(page_identity(soup), book, author):
+        return False
+    number, subtitle = heading_identity(title)
+    for node in soup.select("h1, h2"):
+        heading = node.get_text(" ", strip=True)
+        heading = re.sub(r"[（(]\s*\d+\s*/\s*\d+\s*[）)]$", "", heading).strip()
+        if identity(heading) == identity(title):
+            return True
+        if number > 0 and number not in SPECIAL_CHAPTERS.values():
+            actual, suffix = heading_identity(heading)
+            if actual == number and (not subtitle or not suffix or subtitle == suffix):
+                return True
+    return False
 
 
 class DomainStrategy:
@@ -105,7 +131,7 @@ class FallbackRouter:
     def __init__(self, timeout: float = 8.0, min_char_length: int = 350):
         self.timeout = timeout
         self.extractor = HeuristicExtractor()
-        self.pipeline = RegexCleaningPipeline(min_char_length=min_char_length)
+        self.min_char_length = min_char_length
         self.headers = {
             'User-Agent': (
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -198,42 +224,41 @@ class FallbackRouter:
         self,
         novel_name: str,
         chapter_title: str,
-        max_retries: int = 8
+        max_retries: int = 8,
+        *,
+        author: str = "",
+        client=None,
+        extractor=None,
+        validator=None,
     ) -> Tuple[str, str]:
-        """
-        Executes fallback routing to recover full chapter text.
-        """
+        """Try each candidate through identity, pagination, cleaning and duplicate checks."""
+        if (identity(novel_name) in ("", "未知小说", "未命名小说")
+                or novel_name.startswith(("http://", "https://")) or not chapter_title.strip()):
+            raise SourceExhaustedError(chapter_title, [])
         query = self.build_search_query(novel_name, chapter_title)
         candidates = await self.search_candidates(query)
-
-        if not candidates:
-            raise SourceExhaustedError(chapter_title, f"No fallback candidates found for query: {query}")
-
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
-            for idx, url in enumerate(candidates[:max_retries]):
+        attempted = candidates[:max(0, max_retries)]
+        validator = validator or ContentFingerprintValidator(min_char_length=self.min_char_length)
+        async with AsyncExitStack() as stack:
+            if client is None:
+                client = await stack.enter_async_context(httpx.AsyncClient(
+                    headers=self.headers, timeout=self.timeout, follow_redirects=True))
+            for url in attempted:
                 try:
                     resp = await client.get(url, timeout=self.timeout)
                     if resp.status_code != 200:
                         continue
-
-                    enc = resp.encoding if resp.encoding and resp.encoding != 'iso-8859-1' else 'utf-8'
-                    try:
-                        html = resp.content.decode(enc, errors='replace')
-                    except Exception:
-                        html = resp.text
-
-                    raw_text = self.extractor.extract_article_text(html, url=str(resp.url))
-                    if not raw_text or len(raw_text) < 300:
+                    html = safe_decode_response(resp)
+                    soup = BeautifulSoup(html, "html.parser")
+                    if not _matches_chapter(soup, novel_name, author, chapter_title):
                         continue
-
-                    clean_text = self.pipeline.clean_text(raw_text, chapter_title=chapter_title, source_url=str(resp.url))
-                    if len(clean_text) >= 300:
-                        return clean_text, str(resp.url)
-
-                except Exception:
-                    continue
-
-        raise SourceExhaustedError(
-            chapter_title,
-            f"All {min(len(candidates), max_retries)} candidate fallback sources failed or returned incomplete content"
-        )
+                    actual = str(resp.url)
+                    body = await fetch_complete_chapter(
+                        client, actual, chapter_title, extractor or self.extractor,
+                        min_chars=self.min_char_length, html_preset=html,
+                        expected_book={"title": novel_name, "author": author})
+                    validator.validate_and_record(chapter_title, body, actual)
+                    return body, actual
+                except Exception as error:
+                    _LOG.debug("回源候选未通过核验（%s）", type(error).__name__)
+        raise SourceExhaustedError(chapter_title, attempted)

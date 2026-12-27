@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from httpx import AsyncClient
 import pytest
 
 from core.book_document import parse_document, read_book
@@ -350,8 +351,14 @@ def test_duplicate_from_primary_retries_with_real_engine_and_safe_fallback(txt, 
     updater._catalog.return_value = SOURCE, [row(1), row(2), row(3)]
     engine = updater.universal_engine
     del engine.fetch_single_chapter
-    engine.router.fallback_route = AsyncMock(return_value=("镜像", "https://other.test/3"))
+    mirror = "https://other.test/3"
+    engine.router.search_candidates = AsyncMock(return_value=[mirror])
+    response = httpx.Response(200, request=httpx.Request("GET", mirror), text=(
+        '<meta property="og:novel:book_name" content="山路">'
+        '<meta property="og:novel:author" content="小雨"><h1>第3章</h1>'))
     with patch("core.universal_engine.fetch_complete_chapter", new_callable=AsyncMock) as fetch, \
+            patch("core.fallback_router.fetch_complete_chapter", fetch), \
+            patch.object(AsyncClient, "get", new=AsyncMock(return_value=response)), \
             patch("core.universal_engine.asyncio.sleep", new_callable=AsyncMock):
         fetch.side_effect = [BODY, BODY, BODY, "冬日来临。" + BODY]
         assert asyncio.run(updater.update_book(txt))

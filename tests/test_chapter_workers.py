@@ -88,7 +88,7 @@ def test_legacy_download_rechecks_author_on_primary_and_fallback(tmp_path, fallb
 
     client = httpx.AsyncClient
     app = NovelDownloader(str(tmp_path))
-    app.router.fallback_route = AsyncMock(return_value=("未经核验", "https://book.test/other"))
+    app.router.search_candidates = AsyncMock(return_value=["https://book.test/other"])
     with patch("httpx.AsyncClient", side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
         result = asyncio.run(app.download_novel("雨声", "https://book.test/book"))
     assert requests == ["/book", "/primary", "/other"]

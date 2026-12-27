@@ -84,14 +84,10 @@ class NovelDownloader:
             # 2. Fallback routing if primary extraction failed or was incomplete
             if not clean_body:
                 try:
-                    _, fallback_url = await self.router.fallback_route(
-                        novel_name=novel_name,
-                        chapter_title=chapter.title
-                    )
-                    clean_body = await fetch_complete_chapter(
-                        client, fallback_url, chapter.title, self.extractor,
-                        min_chars=self.pipeline.min_char_length, expected_book=expected)
-                    validator.validate_and_record(chapter.title, clean_body, fallback_url)
+                    clean_body, fallback_url = await self.router.fallback_route(
+                        novel_name=novel_name, chapter_title=chapter.title,
+                        author=author, client=client, extractor=self.extractor,
+                        validator=validator)
                     source_info = f"降级回源 ({fallback_url[:30]}...)"
                 except SourceExhaustedError:
                     clean_body = f"    (全网源站暂未获取到本章完整正文)\n"

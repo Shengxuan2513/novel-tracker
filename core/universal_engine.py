@@ -216,16 +216,10 @@ class UniversalNovelExtractor:
                             await asyncio.sleep(0.3 * (attempt + 1))
                 if content is None:
                     try:
-                        _, fallback_url = await self.router.fallback_route(
-                            novel_name=novel_name, chapter_title=chap_title)
-                        if fallback_url:
-                            # First-page text alone is not proof of completeness.
-                            content = await fetch_complete_chapter(
-                                c, fallback_url, chap_title, self.extractor,
-                                min_chars=self.pipeline.min_char_length,
-                                expected_book={"title": expected_title, "author": book_author})
-                            validator.validate_and_record(chap_title, content, fallback_url)
-                            source = fallback_url
+                        content, source = await self.router.fallback_route(
+                            novel_name=novel_name, chapter_title=chap_title,
+                            author=book_author, client=c, extractor=self.extractor,
+                            validator=validator)
                     except Exception:
                         content = None
                 if content is not None:
