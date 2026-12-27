@@ -42,6 +42,8 @@ class JsonFormatter:
             "author": book_meta.get("author", "未知"),
             "description": book_meta.get("description", ""),
             "source_url": source_url,
+            "complete": book_meta.get("complete", True),
+            "stop_reason": book_meta.get("stop_reason", ""),
             "total_chapters": len(chapters),
             "total_characters": sum(c["character_count"] for c in chapter_list),
             "chapters": chapter_list

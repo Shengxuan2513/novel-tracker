@@ -368,7 +368,7 @@ class UniversalNovelExtractor:
 
         book_meta = {"title": "未知小说", "author": "未知"}
         chapters_data: List[Tuple[int, str, str]] = []
-        source_url = input_target if input_type != InputType.BOOK_NAME else ""
+        source_url = meta_info.get("url", input_target) if input_type != InputType.BOOK_NAME else ""
         chap_list = []
 
         # Case 1: Pure Book Name -> Multi-engine Candidate Discovery
@@ -438,7 +438,7 @@ class UniversalNovelExtractor:
         elif input_type in (InputType.CATALOG_PAGE, InputType.BOOK_DETAIL_PAGE):
             await _log(f"📖 [Catalog] 正在扫描全书目录与分页结构...")
             book_meta, chap_list = await self.catalog_extractor.discover_catalog(
-                input_target,
+                source_url,
                 html_preset=meta_info.get("html")
             )
             if not chap_list:
@@ -449,11 +449,14 @@ class UniversalNovelExtractor:
         elif input_type == InputType.CHAPTER_PAGE:
             await _log(f"🔗 [Chain] 正在沿单章阅读页链式拓扑追溯...")
             book_meta, chapters_data = await self.chain_crawler.crawl_chain(
-                input_target,
+                source_url,
+                html_preset=meta_info.get("html"),
                 start_chapter=start_chapter,
                 max_chapters=limit_chapters,
-                log_callback=log_callback
+                log_callback=_log
             )
+            if book_meta.get("stop_reason"):
+                await _log(f"⚠️ {book_meta['stop_reason']}")
 
         # Fetch chapters with ChapterStorage incremental caching
         if chap_list:
@@ -539,15 +542,18 @@ class UniversalNovelExtractor:
         author = book_meta.get("author") or "未知"
 
         safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", book_title).rstrip(". ") or "未命名小说"
-        suffix = ""
+        # A chain starting at an arbitrary chapter can never prove full coverage.
+        suffix = "（单章接续）" if input_type == InputType.CHAPTER_PAGE else ""
         if start_chapter > 1 or limit_chapters is not None:
             last_index = max(row[0] for row in chapters_data)
-            suffix = f"（章节范围{start_chapter}-{last_index}）"
+            suffix += f"（章节范围{start_chapter}-{last_index}）"
         failed = [row for row in chapters_data if "暂缺" in row[2] or "抓取异常" in row[2]]
-        if failed:
+        partial = bool(failed or book_meta.get("stop_reason"))
+        if partial:
             suffix += "（未完整）"
             book_meta["complete"] = False
-            await _log(f"⚠️ 部分完成：仍有 {len(failed)} 章暂缺，未覆盖已有完整版本。")
+            reason = book_meta.get("stop_reason") or f"仍有 {len(failed)} 章暂缺"
+            await _log(f"⚠️ 部分完成：{reason}，未覆盖已有完整版本。")
         if len(failed) == len(chapters_data):
             await _log("❌ 未取得有效正文，已有文件未修改。")
             return {}
@@ -565,6 +571,6 @@ class UniversalNovelExtractor:
             await _log(f"  ✓ [{fmt.upper()} 导出成功] -> {path}")
 
         elapsed = time.time() - start_time
-        status = "⚠️ 提取部分完成，仍有暂缺章节" if failed else "✅ 提取完成"
+        status = "⚠️ 提取部分完成，结果已另存" if partial else "✅ 提取完成"
         await _log(f"\n{status}，耗时 {elapsed:.2f} 秒。\n")
         return results

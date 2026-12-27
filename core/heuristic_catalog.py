@@ -2,11 +2,12 @@ import asyncio
 import os
 import re
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
+from core.exceptions import NetworkProbeError
 from core.parser import extract_chapter_number
 
 
@@ -118,6 +119,10 @@ class HeuristicCatalogExtractor:
 
         for a in soup.find_all("a", href=True):
             href = a["href"]
+            # A chapter or paging link can itself live under /catalog/.
+            label = a.get_text(strip=True)
+            if re.search(r"上[一]?页|下[一]?页|后一页|Next Page|Previous Page|第.+[章回节]|Chapter\s*\d|^\d+$", label, re.I):
+                continue
             if any(k in href for k in ("/mulu", "/catalog", "/chapters", "/zhangjie", "/dir")):
                 return urljoin(current_url, href)
 
@@ -128,7 +133,12 @@ class HeuristicCatalogExtractor:
         for a in soup.find_all("a", href=True):
             text = a.get_text(strip=True)
             if any(k in text for k in ("下一页", "下一页 »", "Next Page", "后一页")):
-                return urljoin(current_url, a["href"])
+                href = a["href"].strip()
+                if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+                    if a.get("aria-disabled") == "true" or "disabled" in a.get("class", []):
+                        continue
+                    raise NetworkProbeError("目录下一页没有可用链接，无法确认完整性。")
+                return urldefrag(urljoin(current_url, href))[0]
         return None
 
     def parse_single_catalog_page(
@@ -180,7 +190,7 @@ class HeuristicCatalogExtractor:
             if full_url in seen_urls:
                 continue
 
-            if not re.search(r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节]|Chapter\s*\d+|序章|楔子|尾声|番外|终章|大结局|\d+\.|\d+、)', txt, re.I):
+            if not re.search(r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节]|Chapter\s*\d+|序章|楔子|尾声|番外|终章|大结局|完本感言|^\d+(?:[.、]|\s+))', txt, re.I):
                 continue
 
             seen_urls.add(full_url)
@@ -203,13 +213,12 @@ class HeuristicCatalogExtractor:
         book_meta: Dict[str, str] = {"title": "未知小说", "author": "未知"}
         visited_urls = set()
 
-        current_url = target_url
+        current_url = urldefrag(target_url)[0]
 
         async with httpx.AsyncClient(
             headers=self.headers,
             timeout=self.timeout,
-            follow_redirects=True,
-            verify=False
+            follow_redirects=True
         ) as client:
             # 1. Fetch initial page if not preset
             if html_preset:
@@ -217,6 +226,8 @@ class HeuristicCatalogExtractor:
             else:
                 try:
                     resp = await client.get(current_url)
+                    resp.raise_for_status()
+                    current_url = str(resp.url)
                     html = safe_decode_response(resp)
                 except Exception:
                     return book_meta, chapters
@@ -229,18 +240,20 @@ class HeuristicCatalogExtractor:
             if catalog_link and catalog_link != current_url and catalog_link not in visited_urls:
                 try:
                     resp = await client.get(catalog_link)
+                    resp.raise_for_status()
                     c_html = safe_decode_response(resp)
-                    current_url = catalog_link
+                    current_url = str(resp.url)
                     soup = BeautifulSoup(c_html, "html.parser")
                     meta2 = self.extract_novel_meta(soup)
                     if meta2["title"]:
                         book_meta["title"] = meta2["title"]
                     if meta2["author"] != "未知":
                         book_meta["author"] = meta2["author"]
-                except Exception:
-                    pass
+                except httpx.HTTPError as error:
+                    raise NetworkProbeError("无法打开完整目录，已停止提取。") from error
 
             # 2. Extract chapters across paginated catalog pages
+            known_links = set()
             max_pages = 25
             current_page = 1
 
@@ -248,20 +261,28 @@ class HeuristicCatalogExtractor:
                 visited_urls.add(current_url)
 
                 page_chapters = self.parse_single_catalog_page(soup, current_url, start_idx=len(chapters) + 1)
+                page_links = {row[2] for row in page_chapters}
+                if current_page > 1 and not (page_links - known_links):
+                    raise NetworkProbeError(f"目录第 {current_page} 页未识别到新章节，已停止提取。")
+                known_links.update(page_links)
                 chapters.extend(page_chapters)
 
                 next_url = self.find_next_page_link(soup, current_url)
-                if not next_url or next_url in visited_urls:
+                if not next_url:
                     break
+                if next_url in visited_urls or current_page >= max_pages:
+                    raise NetworkProbeError("目录分页循环或达到页数上限，无法确认完整性。")
 
+                current_page += 1
                 try:
-                    current_page += 1
                     resp = await client.get(next_url)
-                    n_html = safe_decode_response(resp)
-                    current_url = next_url
-                    soup = BeautifulSoup(n_html, "html.parser")
-                except Exception:
-                    break
+                    resp.raise_for_status()
+                except httpx.HTTPError as error:
+                    raise NetworkProbeError(f"目录第 {current_page} 页请求失败，已停止提取。") from error
+                current_url = str(resp.url)
+                if current_url in visited_urls:
+                    raise NetworkProbeError("目录分页重定向形成循环，已停止提取。")
+                soup = BeautifulSoup(safe_decode_response(resp), "html.parser")
 
         # Post-process: deduplicate by chapter title
         final_chapters = []
@@ -282,7 +303,8 @@ class HeuristicCatalogExtractor:
                 (new_idx, title, url, num)
                 for new_idx, (_, title, url, num) in enumerate(final_chapters, 1)
             ]
-        elif len(valid_chapters) >= 10 and valid_chapters[0][3] > valid_chapters[-1][3]:
+        elif (len(valid_chapters) >= 2 and
+              all(a[3] > b[3] for a, b in zip(valid_chapters, valid_chapters[1:]))):
             final_chapters.reverse()
             final_chapters = [
                 (new_idx, title, url, num)

@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 
 from core.heuristic_extractor import HeuristicExtractor
 from core.pipeline import RegexCleaningPipeline
-from core.parser import extract_chapter_number
+from core.heuristic_catalog import safe_decode_response
 from core.chapter_fetcher import fetch_complete_chapter
 
 
@@ -48,17 +48,17 @@ class ChainedChapterCrawler:
                 href = a["href"]
                 if not href.startswith("javascript") and not href.startswith("#"):
                     target = urljoin(current_url, href)
-                    if target != current_url and not target.endswith("/"):
-                        return target
+                    return target
         return None
 
     async def crawl_chain(
         self,
         start_chapter_url: str,
-        max_chapters: int = 2000,
+        max_chapters: Optional[int] = None,
         progress_callback = None,
         start_chapter: int = 1,
-        log_callback = None
+        log_callback = None,
+        html_preset: Optional[str] = None
     ) -> Tuple[Dict[str, str], List[Tuple[int, str, str]]]:
         """
         Sequentially crawls along the chapter chain.
@@ -70,35 +70,31 @@ class ChainedChapterCrawler:
         current_url = start_chapter_url
         seen_urls = set()
         idx = 1
+        safety_limit = max_chapters is None
         max_chapters = max_chapters if max_chapters is not None else 2000
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
             while current_url and idx < start_chapter + max_chapters:
                 if current_url in seen_urls:
+                    meta["stop_reason"] = "下一章链接循环"
                     break
                 seen_urls.add(current_url)
 
                 try:
-                    resp = await client.get(current_url)
-                    html = ""
-                    if resp.status_code == 200:
-                        enc = resp.encoding if resp.encoding and resp.encoding != 'iso-8859-1' else 'utf-8'
-                        try:
-                            html = resp.content.decode(enc, errors='replace')
-                        except Exception:
-                            html = resp.text
-
-                    if resp.status_code in (403, 503) or "Just a moment" in html or "请稍候" in html or not html:
-                        try:
-                            from core.browser_fetcher import BrowserFetcher
-                            bf = BrowserFetcher()
-                            rendered = await bf.fetch_html(current_url)
-                            if rendered:
-                                html = rendered
-                        except Exception:
-                            pass
-
-                    if not html:
+                    if idx == 1 and html_preset:
+                        html = html_preset
+                    else:
+                        resp = await client.get(current_url)
+                        resp.raise_for_status()
+                        actual = str(resp.url)
+                        if actual != current_url and actual in seen_urls:
+                            meta["stop_reason"] = "下一章重定向循环"
+                            break
+                        current_url = actual
+                        seen_urls.add(actual)
+                        html = safe_decode_response(resp)
+                    if not html.strip() or "Just a moment" in html or "请稍候" in html[:200]:
+                        meta["stop_reason"] = f"第 {idx} 个页面未返回正文"
                         break
 
                     soup = BeautifulSoup(html, "html.parser")
@@ -133,11 +129,15 @@ class ChainedChapterCrawler:
 
                     # Find next chapter
                     next_url = self.find_next_chapter_url(soup, final_url)
-                    if not next_url or next_url == current_url:
+                    if not next_url:
                         break
                     current_url = next_url
                     idx += 1
-                except Exception:
+                except Exception as error:
+                    meta["stop_reason"] = f"读取第 {idx} 个章节时中断（{type(error).__name__}）"
                     break
+            else:
+                if safety_limit and current_url:
+                    meta["stop_reason"] = "已达到单章链接追踪上限，仍有后续章节"
 
         return meta, chapters

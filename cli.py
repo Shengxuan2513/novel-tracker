@@ -179,16 +179,18 @@ async def cmd_download(novel_name: str, url: Optional[str], start: int, limit: O
     if not url:
         results = await UniversalNovelExtractor(output_dir=output, concurrency=concurrency).extract(
             novel_name, formats=["txt"], start_chapter=start, limit_chapters=limit)
-        if not results:
+        if not results or any("（未完整）" in os.path.basename(path) for path in results.values()):
             raise SystemExit(2)
         return
     downloader = NovelDownloader(output_dir=output, concurrency=concurrency)
-    await downloader.download_novel(
+    path = await downloader.download_novel(
         novel_name=novel_name,
         catalog_url=url,
         start_chapter=start,
         limit_chapters=limit
     )
+    if not path or "（未完整）" in os.path.basename(path):
+        raise SystemExit(2)
 
 
 async def cmd_extract(target: str, formats: str, start: int, limit: Optional[int], output: str, concurrency: int):
