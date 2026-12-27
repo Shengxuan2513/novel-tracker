@@ -28,6 +28,7 @@ from core.source_cache import SourceCache
 from core.redirect_resolver import RedirectResolver
 from core.chapter_storage import ChapterStorage
 from core.chapter_fetcher import fetch_complete_chapter
+from core.chapter_workers import run_chapter_workers
 from core.safe_publish import capture_states, publish_outputs
 from pathlib import Path
 from core.paths import downloads_dir
@@ -243,18 +244,20 @@ class UniversalNovelExtractor:
         if log_callback:
             await log_callback(f"\n🩺 [差额审计] 发现 {len(failed_items)} 章正文缺失 (缺失率 {defect_rate*100:.1f}%)，启动第二轮镜像差额定向自愈...")
 
-        async def _heal_one(arr_idx: int, c_idx: int, c_title: str):
-            url = (chapter_urls or {}).get(c_idx)
-            if not url:
-                return
-            _, _, content = await self.fetch_single_chapter(
-                novel_name, c_idx, c_title, url, semaphore, persist=True, book_author=book_author,
-                validator=validator)
-            if not is_invalid_body(content):
-                chapters_data[arr_idx] = (c_idx, c_title, content)
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout,
+                                     follow_redirects=True) as client:
+            async def heal_one(item):
+                arr_idx, c_idx, c_title = item
+                url = (chapter_urls or {}).get(c_idx)
+                if not url:
+                    return
+                _, _, content = await self.fetch_single_chapter(
+                    novel_name, c_idx, c_title, url, semaphore, persist=True, book_author=book_author,
+                    validator=validator, client=client)
+                if not is_invalid_body(content):
+                    chapters_data[arr_idx] = (c_idx, c_title, content)
 
-        heal_tasks = [_heal_one(arr_idx, c_idx, c_title) for arr_idx, c_idx, c_title in failed_items]
-        await asyncio.gather(*heal_tasks, return_exceptions=True)
+            await run_chapter_workers(failed_items, self.concurrency, heal_one)
 
         remaining_failed = sum(1 for _, _, content in chapters_data if is_invalid_body(content))
         final_defect_rate = remaining_failed / len(chapters_data)
@@ -395,26 +398,20 @@ class UniversalNovelExtractor:
                     follow_redirects=True,
                     limits=httpx.Limits(max_connections=35, max_keepalive_connections=25)
                 ) as shared_client:
-                    tasks = [
-                        asyncio.create_task(self.fetch_single_chapter(
+                    total = len(needed_chaps)
+
+                    async def collect(item):
+                        idx, title, url, _ = item
+                        res = await self.fetch_single_chapter(
                             novel_name_for_tasks, idx, title, url, semaphore, client=shared_client,
-                            book_author=book_author, validator=validator))
-                        for idx, title, url, _ in needed_chaps
-                    ]
-                    try:
-                        total = len(tasks)
-                        for completed, future in enumerate(asyncio.as_completed(tasks), 1):
-                            res = await future
-                            fetched_results.append(res)
-                            if completed % 10 == 0 or completed == total:
-                                pct = completed / total * 100
-                                await _log(f"📥 增量进度: [{completed}/{total}] {pct:.1f}% ({res[1][:15]}...)")
-                    finally:
-                        # Never leave chapter requests running after the parent is cancelled.
-                        for task in tasks:
-                            if not task.done():
-                                task.cancel()
-                        await asyncio.gather(*tasks, return_exceptions=True)
+                            book_author=book_author, validator=validator)
+                        fetched_results.append(res)
+                        completed = len(fetched_results)
+                        if completed % 10 == 0 or completed == total:
+                            pct = completed / total * 100
+                            await _log(f"📥 增量进度: [{completed}/{total}] {pct:.1f}% ({res[1][:15]}...)")
+
+                    await run_chapter_workers(needed_chaps, self.concurrency, collect)
 
             # Failed placeholders remain visible, without becoming complete cache entries.
             cached.update({row[0]: row for row in fetched_results})

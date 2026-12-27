@@ -1,7 +1,9 @@
 """Incremental updates that retry gaps and publish TXT/EPUB together."""
 import asyncio
 from pathlib import Path
+
 import httpx
+from core.chapter_workers import run_chapter_workers
 from core.book_document import Chapter, read_book, parse_document, defective, render_document
 from core._update_checks import (
     UpdateValidator, output_paths, read_for_update, render_update, serial_catalog, validate_sequence,
@@ -31,12 +33,12 @@ def save_book(file_path, header, chapters, title, author, source_url, expected, 
 
 
 class IncrementalNovelUpdater:
-    def __init__(self, timeout=12.0, concurrency=15):
+    def __init__(self, timeout=12.0, concurrency=15, *, output_dir=None):
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("并发数必须大于零。")
         self.timeout = timeout
         self.concurrency = concurrency
-        self.universal_engine = UniversalNovelExtractor(timeout=timeout, min_char_length=350)
+        self.universal_engine = UniversalNovelExtractor(output_dir=output_dir, timeout=timeout, min_char_length=350)
         self.catalog_extractor = self.universal_engine.catalog_extractor
 
     def analyze_local_file(self, file_path):
@@ -103,27 +105,18 @@ class IncrementalNovelUpdater:
         successful, failures = {}, []
         async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True,
                                     headers=self.universal_engine.headers) as client:
-            pending = iter(selected.items())
+            async def collect(item):
+                number, (index, chapter_title, url) = item
+                _, _, content = await self.universal_engine.fetch_single_chapter(
+                    title, index, chapter_title, url, semaphore, persist=False, client=client,
+                    book_author=author, validator=validator)
+                original = local.get(number)
+                if validator.accepts(chapter_title, content):
+                    successful[number] = Chapter(number, original.title if original else chapter_title, content)
+                else:
+                    failures.append(number)
 
-            async def worker():
-                for number, (index, chapter_title, url) in pending:
-                    _, _, content = await self.universal_engine.fetch_single_chapter(
-                        title, index, chapter_title, url, semaphore, persist=False, client=client,
-                        book_author=author, validator=validator)
-                    original = local.get(number)
-                    if validator.accepts(chapter_title, content):
-                        successful[number] = Chapter(number, original.title if original else chapter_title, content)
-                    else:
-                        failures.append(number)
-
-            tasks = [asyncio.create_task(worker()) for _ in range(min(self.concurrency, len(selected)))]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await run_chapter_workers(selected.items(), self.concurrency, collect)
         if not successful:
             print("❌ 未取得可安全替换或新增的章节，原文件未修改；下次执行会重试。")
             return False

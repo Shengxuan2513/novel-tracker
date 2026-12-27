@@ -8,12 +8,14 @@ import os
 from typing import Optional, Tuple
 import httpx
 
-from core.exceptions import DataIncompleteError, SourceExhaustedError
+from core.exceptions import SourceExhaustedError
+from core.content_fingerprint import ContentFingerprintValidator
 from core.heuristic_extractor import HeuristicExtractor
 from core.pipeline import RegexCleaningPipeline
 from core.fallback_router import FallbackRouter
 from core.probe import MasterProbe, ChapterMetadata
 from core.chapter_fetcher import fetch_complete_chapter
+from core.chapter_workers import run_chapter_workers
 from core.safe_publish import publish_outputs, capture_states
 from pathlib import Path
 import re
@@ -31,6 +33,8 @@ class NovelDownloader:
         min_char_length: int = 500
     ):
         self.output_dir = output_dir or downloads_dir()
+        if type(concurrency) is not int or concurrency < 1:
+            raise ValueError("并发数必须是正整数。")
         self.concurrency = concurrency
         self.timeout = timeout
         self.probe = MasterProbe(timeout=timeout)
@@ -53,7 +57,8 @@ class NovelDownloader:
         client: httpx.AsyncClient,
         novel_name: str,
         chapter: ChapterMetadata,
-        semaphore: asyncio.Semaphore
+        semaphore: asyncio.Semaphore,
+        *, author: str = "", validator=None
     ) -> Tuple[int, str, str, str]:
         """
         Fetches single chapter content. If primary source is incomplete or errors,
@@ -64,27 +69,29 @@ class NovelDownloader:
         async with semaphore:
             clean_body: Optional[str] = None
             source_info = "主节点"
+            validator = validator or self.pipeline.validator
+            expected = {"title": novel_name, "author": author}
 
             # 1. Attempt primary node extraction
             try:
                 clean_body = await fetch_complete_chapter(
                     client, chapter.url, chapter.title, self.extractor,
-                    min_chars=self.pipeline.min_char_length, expected_book={"title": novel_name})
-                self.pipeline.validator.validate_and_record(chapter.title, clean_body, chapter.url)
-            except (DataIncompleteError, Exception):
+                    min_chars=self.pipeline.min_char_length, expected_book=expected)
+                validator.validate_and_record(chapter.title, clean_body, chapter.url)
+            except Exception:
                 clean_body = None
 
             # 2. Fallback routing if primary extraction failed or was incomplete
             if not clean_body:
                 try:
-                    fallback_text, fallback_url = await self.router.fallback_route(
+                    _, fallback_url = await self.router.fallback_route(
                         novel_name=novel_name,
                         chapter_title=chapter.title
                     )
                     clean_body = await fetch_complete_chapter(
                         client, fallback_url, chapter.title, self.extractor,
-                        min_chars=self.pipeline.min_char_length, expected_book={"title": novel_name})
-                    self.pipeline.validator.validate_and_record(chapter.title, clean_body, fallback_url)
+                        min_chars=self.pipeline.min_char_length, expected_book=expected)
+                    validator.validate_and_record(chapter.title, clean_body, fallback_url)
                     source_info = f"降级回源 ({fallback_url[:30]}...)"
                 except SourceExhaustedError:
                     clean_body = f"    (全网源站暂未获取到本章完整正文)\n"
@@ -106,6 +113,10 @@ class NovelDownloader:
         """
         Downloads novel chapters using MasterProbe + FallbackRouter architecture.
         """
+        if type(start_chapter) is not int or start_chapter < 1:
+            raise ValueError("起始章必须是正整数。")
+        if limit_chapters is not None and (type(limit_chapters) is not int or limit_chapters < 1):
+            raise ValueError("章节数必须是正整数。")
         initial = capture_states([os.path.join(self.output_dir, name) for name in os.listdir(self.output_dir)
                                   if os.path.isfile(os.path.join(self.output_dir, name))])
         print(f"📡 [MasterProbe] 正在探测目录元数据: {catalog_url} ...")
@@ -139,22 +150,21 @@ class NovelDownloader:
         semaphore = asyncio.Semaphore(self.concurrency)
         results = []
         fallback_count = 0
+        validator = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
 
         async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
-            tasks = [
-                self.fetch_single_chapter(client, novel_name, ch, semaphore)
-                for ch in chapters_to_download
-            ]
-
-            completed = 0
-            for f in asyncio.as_completed(tasks):
-                res = await f
+            async def collect(chapter):
+                nonlocal fallback_count
+                res = await self.fetch_single_chapter(
+                    client, novel_name, chapter, semaphore, author=author, validator=validator)
                 results.append(res)
-                completed += 1
+                completed = len(results)
                 if "降级" in res[3]:
                     fallback_count += 1
                 percent = (completed / total) * 100
                 print(f"\r📥 采集进度: [{completed}/{total}] {percent:.1f}% [{res[3]}] ({res[1][:18]}...)", end="", flush=True)
+
+            await run_chapter_workers(chapters_to_download, self.concurrency, collect)
 
         print(f"\n\n💾 采集完毕 (共触发 {fallback_count} 次多源降级回源)，正在规范化合并至落盘文件...")
         results.sort(key=lambda x: x[0])

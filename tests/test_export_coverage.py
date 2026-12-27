@@ -164,7 +164,7 @@ def test_legacy_downloader_checks_real_chapter_coverage(tmp_path, engine):
         for i, n in enumerate((2, 3), 1)
     ])
 
-    async def fetch(client, name, row, semaphore):
+    async def fetch(client, name, row, semaphore, **kwargs):
         return row.index, row.title, PROSE + row.title, "主节点"
 
     downloader.fetch_single_chapter = fetch
