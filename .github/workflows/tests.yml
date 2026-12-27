@@ -1,0 +1,35 @@
+name: Python regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install project with test dependencies
+        run: python -m pip install -e ".[test]" build
+      - name: Run isolated regression tests
+        env:
+          PYTHONUTF8: "1"
+          NOVEL_TRACKER_DATA_DIR: ${{ runner.temp }}/novel-tracker-tests
+        run: python -m pytest tests -q
+      - name: Build distribution from source archive
+        run: python -m build
+      - name: Verify wheel assets
+        run: python scripts/check_wheel.py dist
