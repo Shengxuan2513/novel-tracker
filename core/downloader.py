@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 from core.paths import downloads_dir
 from core.catalog_quality import assess_catalog, matches_book
-from core.export_guard import check_existing_exports
+from core.export_guard import check_existing_exports, missing_format_warning
 
 
 class NovelDownloader:
@@ -168,7 +168,8 @@ class NovelDownloader:
         if partial:
             output_file_path = os.path.splitext(output_file_path)[0] + "（未完整）.txt"
             print(f"⚠️ 部分完成：暂缺 {failures} 章，缺号 {quality.missing} 个，重号 {quality.repeated} 个，已另存。")
-        check_existing_exports([output_file_path], novel_name, author, len(results))
+        check_existing_exports([output_file_path], novel_name, author, len(results),
+                               chapter_titles=[row[1] for row in results])
         expected = {str(Path(output_file_path).resolve()): initial.get(str(Path(output_file_path).resolve()))}
 
         with publish_outputs([output_file_path], expected=expected) as staged:
@@ -181,5 +182,8 @@ class NovelDownloader:
                 for _, _, content, _ in results:
                     f.write(content + "\n")
 
+        warning = missing_format_warning([output_file_path])
+        if warning:
+            print(f"⚠️ {warning}")
         print(f"🎉 规范化文本已成功落盘至: {output_file_path}")
         return output_file_path

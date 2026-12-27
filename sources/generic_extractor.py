@@ -30,7 +30,7 @@ async def extract_latest_from_page(url: str, timeout: float = 5.0) -> Optional[T
     }
 
     try:
-        async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=headers, timeout=timeout, follow_redirects=True) as client:
             resp = await client.get(url)
             if resp.status_code != 200:
                 return None

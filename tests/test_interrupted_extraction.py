@@ -123,7 +123,7 @@ def test_numeric_catalog_and_redirected_pagination(tmp_path, monkeypatch):
 
     async def fetch(name, index, title, url, *args, **kwargs):
         assert url.startswith("https://novel.test/books/")
-        return index, title, BODY
+        return index, title, BODY + title
 
     engine.fetch_single_chapter = fetch
     with transport(handler):

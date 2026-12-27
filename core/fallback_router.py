@@ -133,7 +133,7 @@ class FallbackRouter:
         candidates: List[str] = []
         encoded_q = urllib.parse.quote(query)
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
             # 1. Baidu Search
             try:
                 baidu_url = f"https://www.baidu.com/s?wd={encoded_q}&rn=10"
@@ -209,7 +209,7 @@ class FallbackRouter:
         if not candidates:
             raise SourceExhaustedError(chapter_title, f"No fallback candidates found for query: {query}")
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
             for idx, url in enumerate(candidates[:max_retries]):
                 try:
                     resp = await client.get(url, timeout=self.timeout)

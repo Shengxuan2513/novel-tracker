@@ -12,6 +12,7 @@ from core.export_guard import check_existing_exports
 from core.formatters import EpubFormatter, JsonFormatter, TxtFormatter
 from core.universal_engine import UniversalNovelExtractor
 from core.url_classifier import InputType
+from core.text_quality import is_placeholder
 
 BODY = "山道已有薄霜，石桥暂缺的那块木板被人重新铺好了。" * 35
 META = {"title": "山道", "author": "甲"}
@@ -126,3 +127,26 @@ def test_protect_longer_book_and_other_author(tmp_path, suffix, formatter):
         check_existing_exports([path], "山道", "甲", 1)
     with pytest.raises(ValueError, match="作者"):
         check_existing_exports([path], "山道", "乙", 3)
+
+
+@pytest.mark.parametrize("cache_count", [2, 3])
+def test_duplicate_body_cannot_become_complete_on_retry(tmp_path, monkeypatch, cache_count):
+    monkeypatch.setenv("NOVEL_TRACKER_DATA_DIR", str(tmp_path))
+    engine = UniversalNovelExtractor(output_dir=str(tmp_path))
+    engine.classifier.classify = AsyncMock(return_value=(InputType.CATALOG_PAGE, {}))
+    engine.catalog_extractor.discover_catalog = AsyncMock(return_value=(META.copy(), catalog(1, 2, 3)))
+    engine.router.fallback_route = AsyncMock(return_value=(None, ""))
+    for i in range(1, cache_count + 1):
+        engine.storage.save_chapter("山道", i, f"第{i}章", BODY, author="甲")
+    client_class = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(500))
+    with patch("httpx.AsyncClient", side_effect=lambda **kw: client_class(transport=transport, **kw)), \
+            patch("core.universal_engine.fetch_complete_chapter", new=AsyncMock(return_value=BODY)) as fetch, \
+            patch("core.universal_engine.asyncio.sleep", new=AsyncMock()):
+        paths = asyncio.run(engine.extract(URL, formats=["json"]))
+    assert fetch.await_count > 0
+    data = json.loads(Path(paths["json"]).read_text(encoding="utf8"))
+    assert not data["complete"]
+    assert is_placeholder(data["chapters"][2]["paragraphs"][0])
+    assert "未完整" in paths["json"]
+    assert not (tmp_path / "《山道》.json").exists()

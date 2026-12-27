@@ -7,6 +7,7 @@ and EPUB/TXT/JSON formatting.
 """
 
 import asyncio
+import inspect
 import os
 import re
 import time
@@ -14,14 +15,14 @@ import urllib.parse
 from typing import Dict, List, Optional, Tuple
 
 import httpx
-from bs4 import BeautifulSoup
+from core.catalog_search import find_catalog_candidates
 
 from core.url_classifier import URLClassifier, InputType
 from core.heuristic_catalog import HeuristicCatalogExtractor
 from core.chain_crawler import ChainedChapterCrawler
 from core.rule_extractor import DualTrackExtractor
 from core.pipeline import RegexCleaningPipeline
-from core.fallback_router import FallbackRouter, DomainStrategy
+from core.fallback_router import FallbackRouter
 from core.formatters import TxtFormatter, JsonFormatter, EpubFormatter
 from core.source_cache import SourceCache
 from core.redirect_resolver import RedirectResolver
@@ -30,7 +31,9 @@ from core.chapter_fetcher import fetch_complete_chapter
 from core.safe_publish import capture_states, publish_outputs
 from pathlib import Path
 from core.paths import downloads_dir
-from core.export_guard import check_existing_exports
+from core.export_guard import check_existing_exports, missing_format_warning
+from core.content_fingerprint import ContentFingerprintValidator
+from core.exceptions import DataIncompleteError
 from core.catalog_quality import assess_catalog, catalog_rank, known_author, matches_book
 from core.text_quality import is_invalid_body, visible_length
 
@@ -69,112 +72,10 @@ class UniversalNovelExtractor:
         os.makedirs(self.output_dir, exist_ok=True)
 
     async def find_authentic_catalog_candidates(self, book_name: str) -> List[str]:
-        """
-        Searches across DirectSiteSearchHub, SourceManager, and multi-engine SERP,
-        decrypts search redirects, and applies domain strategy filtering.
-        """
-        raw_candidates: List[str] = []
-
-        # 1. First priority: Direct novel site search endpoints
-        try:
-            from core.direct_site_search import DirectSiteSearchHub
-            hub = DirectSiteSearchHub(timeout=self.timeout)
-            direct_hits = await hub.search_all_direct_sites(book_name)
-            for url in direct_hits:
-                if url and url not in raw_candidates:
-                    raw_candidates.append(url)
-        except Exception:
-            pass
-
-        # 2. Second priority: Multi-source search manager
-        try:
-            from sources.manager import SourceManager
-            sm = SourceManager(timeout=self.timeout)
-            _, all_res = await sm.search_novel(book_name)
-            for r in all_res:
-                if r.book_url and r.book_url not in raw_candidates:
-                    raw_candidates.append(r.book_url)
-                if r.latest_chapter_url and r.latest_chapter_url not in raw_candidates:
-                    raw_candidates.append(r.latest_chapter_url)
-        except Exception:
-            pass
-
-        # 3. Third priority: Multi-Engine Fallback SERP search
-        search_queries = [
-            f"{book_name} 目录",
-            f"{book_name} 最新章节",
-            f"{book_name} 笔趣阁 目录",
-            f"{book_name} 章节列表"
-        ]
-
-        async with httpx.AsyncClient(
-            headers=self.headers,
-            timeout=self.timeout,
-            follow_redirects=True,
-            verify=False
-        ) as client:
-            for q in search_queries:
-                encoded_q = urllib.parse.quote(q)
-
-                # 360 Search endpoint
-                try:
-                    so_url = f"https://www.so.com/s?q={encoded_q}"
-                    resp = await client.get(so_url)
-                    if resp.status_code == 200:
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        for a in soup.select(".res-list h3 a"):
-                            j_url = a.get("href", "")
-                            if j_url and j_url not in raw_candidates:
-                                raw_candidates.append(j_url)
-                except Exception:
-                    pass
-
-                # Baidu search endpoint
-                try:
-                    baidu_url = f"https://www.baidu.com/s?wd={encoded_q}&rn=10"
-                    resp = await client.get(baidu_url)
-                    if resp.status_code == 200:
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        for a in soup.select(".result h3 a, .c-container h3 a"):
-                            href = a.get("href", "")
-                            if href and href.startswith("http") and href not in raw_candidates:
-                                raw_candidates.append(href)
-                except Exception:
-                    pass
-
-                # DuckDuckGo HTML endpoint
-                try:
-                    url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        for a in soup.select(".results .result__url"):
-                            href = a.get_text(strip=True)
-                            if not href.startswith("http"):
-                                href = f"https://{href}"
-                            if href not in raw_candidates:
-                                raw_candidates.append(href)
-                except Exception:
-                    pass
-
-                # Bing search endpoint
-                try:
-                    bing_url = f"https://cn.bing.com/search?q={encoded_q}&setlang=zh-Hans"
-                    resp = await client.get(bing_url)
-                    if resp.status_code == 200:
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        for a in soup.select("#b_results .b_algo h2 a[href]"):
-                            href = a["href"].strip()
-                            if href.startswith("http") and href not in raw_candidates:
-                                raw_candidates.append(href)
-                except Exception:
-                    pass
-
-        # Phase 1: Decrypt and resolve all search engine redirect links before blacklisting
-        resolved_candidates = await self.resolver.resolve_all(raw_candidates, concurrency=12)
-
-        # Apply domain strategy filtering and scoring on canonical URLs
-        return DomainStrategy.filter_and_sort_candidates(resolved_candidates)
+        """Discover candidate catalogs with one bounded request pool."""
+        return await find_catalog_candidates(
+            book_name, resolver=self.resolver, headers=self.headers,
+            timeout=self.timeout, concurrency=self.concurrency)
 
     async def probe_catalog_usability(
         self,
@@ -258,14 +159,16 @@ class UniversalNovelExtractor:
 
     async def fetch_single_chapter(
         self, novel_name, chap_index, chap_title, chap_url, semaphore,
-        log_callback=None, persist=True, client=None, book_author=""
+        log_callback=None, persist=True, client=None, book_author="", validator=None
     ):
         """Use the same complete-chapter reader for downloads, updates and repair."""
         async with semaphore:
-            if persist and book_author and book_author != "未知":
+            # A supplied task validator already includes the validated cache snapshot.
+            if validator is None and persist and known_author(book_author):
                 cached = self.storage.get_chapter(novel_name, chap_index, book_author)
                 if cached and self.storage.valid(cached, chap_title, self.pipeline.min_char_length):
                     return (chap_index, cached.get("title", chap_title), cached["content"])
+            validator = validator or self.pipeline.validator
             own_client = client is None
             c = client or httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True)
             try:
@@ -278,7 +181,7 @@ class UniversalNovelExtractor:
                             c, chap_url, chap_title, self.extractor,
                             min_chars=self.pipeline.min_char_length,
                             expected_book={"title": expected_title, "author": book_author})
-                        self.pipeline.validator.validate_and_record(chap_title, content, chap_url)
+                        validator.validate_and_record(chap_title, content, chap_url)
                         break
                     except Exception:
                         content = None
@@ -294,7 +197,7 @@ class UniversalNovelExtractor:
                                 c, fallback_url, chap_title, self.extractor,
                                 min_chars=self.pipeline.min_char_length,
                                 expected_book={"title": expected_title, "author": book_author})
-                            self.pipeline.validator.validate_and_record(chap_title, content, fallback_url)
+                            validator.validate_and_record(chap_title, content, fallback_url)
                             source = fallback_url
                     except Exception:
                         content = None
@@ -319,7 +222,8 @@ class UniversalNovelExtractor:
         semaphore: asyncio.Semaphore,
         log_callback: Optional[callable] = None,
         book_author: str = "",
-        chapter_urls=None
+        chapter_urls=None,
+        validator=None
     ) -> Tuple[List[Tuple[int, str, str]], float]:
         """
         Audits chapters_data for missing/incomplete chapters and triggers targeted cross-source fallback healing.
@@ -344,7 +248,8 @@ class UniversalNovelExtractor:
             if not url:
                 return
             _, _, content = await self.fetch_single_chapter(
-                novel_name, c_idx, c_title, url, semaphore, persist=True, book_author=book_author)
+                novel_name, c_idx, c_title, url, semaphore, persist=True, book_author=book_author,
+                validator=validator)
             if not is_invalid_body(content):
                 chapters_data[arr_idx] = (c_idx, c_title, content)
 
@@ -394,10 +299,9 @@ class UniversalNovelExtractor:
             print(msg, flush=True)
             if log_callback:
                 try:
-                    if asyncio.iscoroutinefunction(log_callback):
-                        await log_callback(msg)
-                    else:
-                        log_callback(msg)
+                    outcome = log_callback(msg)
+                    if inspect.isawaitable(outcome):
+                        await outcome
                 except Exception:
                     pass
 
@@ -463,11 +367,16 @@ class UniversalNovelExtractor:
                 target_chaps = target_chaps[:limit_chapters]
 
             # Only read requested chapters. Use the exact rows that were validated.
+            validator = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
             cached = {}
             if known_author(book_author):
                 for index, title, url, number in target_chaps:
                     row = self.storage.get_chapter(novel_name_for_tasks, index, book_author)
                     if self.storage.valid(row, title, self.pipeline.min_char_length, number):
+                        try:
+                            validator.validate_and_record(title, row["content"], url)
+                        except DataIncompleteError:
+                            continue
                         cached[index] = (index, title, row["content"])
             needed_chaps = [c for c in target_chaps if c[0] not in cached]
 
@@ -487,19 +396,25 @@ class UniversalNovelExtractor:
                     limits=httpx.Limits(max_connections=35, max_keepalive_connections=25)
                 ) as shared_client:
                     tasks = [
-                        self.fetch_single_chapter(novel_name_for_tasks, idx, title, url, semaphore, log_callback=None, persist=True, client=shared_client, book_author=book_author)
+                        asyncio.create_task(self.fetch_single_chapter(
+                            novel_name_for_tasks, idx, title, url, semaphore, client=shared_client,
+                            book_author=book_author, validator=validator))
                         for idx, title, url, _ in needed_chaps
                     ]
-
-                    completed = 0
-                    total = len(tasks)
-                    for coro in asyncio.as_completed(tasks):
-                        res = await coro
-                        fetched_results.append(res)
-                        completed += 1
-                        if completed % 10 == 0 or completed == total:
-                            pct = completed / total * 100
-                            await _log(f"📥 增量进度: [{completed}/{total}] {pct:.1f}% ({res[1][:15]}...)")
+                    try:
+                        total = len(tasks)
+                        for completed, future in enumerate(asyncio.as_completed(tasks), 1):
+                            res = await future
+                            fetched_results.append(res)
+                            if completed % 10 == 0 or completed == total:
+                                pct = completed / total * 100
+                                await _log(f"📥 增量进度: [{completed}/{total}] {pct:.1f}% ({res[1][:15]}...)")
+                    finally:
+                        # Never leave chapter requests running after the parent is cancelled.
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
 
             # Failed placeholders remain visible, without becoming complete cache entries.
             cached.update({row[0]: row for row in fetched_results})
@@ -513,9 +428,18 @@ class UniversalNovelExtractor:
                 semaphore=semaphore,
                 log_callback=_log,
                 book_author=book_author,
-                chapter_urls={row[0]: row[2] for row in target_chaps}
+                chapter_urls={row[0]: row[2] for row in target_chaps}, validator=validator
             )
 
+            # Validate the actual assembled rows, including cached and recovered ones.
+            final_check = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
+            for position, (idx, title, body) in enumerate(chapters_data):
+                if is_invalid_body(body):
+                    continue
+                try:
+                    final_check.validate_and_record(title, body)
+                except DataIncompleteError:
+                    chapters_data[position] = (idx, title, "【暂缺】")
             quality = assess_catalog(target_chaps)
             if not quality.continuous:
                 book_meta["stop_reason"] = f"目录有 {quality.missing} 个缺号，{quality.repeated} 个重复章号"
@@ -551,7 +475,8 @@ class UniversalNovelExtractor:
                    for fmt in exporters if fmt in formats}
         if not targets:
             raise ValueError("请至少选择一种有效导出格式。")
-        check_existing_exports(targets.values(), book_title, author, len(chapters_data))
+        check_existing_exports(targets.values(), book_title, author, len(chapters_data),
+                               chapter_titles=[row[1] for row in chapters_data])
         expected = {path: initial_states.get(path) for path in targets.values()}
         with publish_outputs(list(targets.values()), expected=expected) as staged:
             for fmt, path in targets.items():
@@ -565,6 +490,9 @@ class UniversalNovelExtractor:
                 author=book_author or "未知", success_rate=(1.0 - defect_rate) * 100.0,
                 status="healthy" if defect_rate < 0.2 else "degraded",
             )
+        warning = missing_format_warning(targets.values())
+        if warning:
+            await _log(f"⚠️ {warning}")
         results.update(targets)
         for fmt, path in targets.items():
             await _log(f"  ✓ [{fmt.upper()} 导出成功] -> {path}")
