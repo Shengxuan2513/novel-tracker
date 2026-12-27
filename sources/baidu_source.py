@@ -3,6 +3,7 @@ Baidu Search Source.
 Searches Baidu for novel updates and extracts latest chapter information and links.
 """
 
+import logging
 import re
 import urllib.parse
 from typing import List
@@ -27,8 +28,7 @@ class BaiduSearchSource(BaseSource):
             async with httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             ) as client:
                 resp = await client.get(url)
                 if resp.status_code != 200:
@@ -50,6 +50,7 @@ class BaiduSearchSource(BaseSource):
                     if clean_book not in clean_title:
                         continue
 
+                    body_text = item.get_text(" ", strip=True)
                     # Search for chapter regex
                     matches = re.findall(
                         r'(第\s*[0-9零一二两三四五六七八九十百千万]+\s*[章节回集卷篇节][^\s,，。；\n\r<]{0,30})',
@@ -97,7 +98,9 @@ class BaiduSearchSource(BaseSource):
                             source_domain="baidu.com"
                         ))
 
-        except Exception:
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "搜索来源 %s 无法返回结果（%s）", self.domain, type(error).__name__
+            )
 
         return results

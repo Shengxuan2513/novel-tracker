@@ -1,23 +1,17 @@
-"""
-Direct Site Search Hub (站内直连检索池).
-Bypasses public search engines by dispatching search queries directly to known novel CMS endpoints.
-Solves the '搜不到' (noindex/nofollow exclusion) and '不让搜' (public SERP blocking) problems.
-"""
-
+"""Catalog lookup on configured sites, shared by standalone and combined search."""
 import asyncio
 import re
 import urllib.parse
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Dict
 import httpx
 from bs4 import BeautifulSoup
 
 from core.fallback_router import DomainStrategy
+from core.heuristic_catalog import safe_decode_response
 
 
 class DirectSiteSearchHub:
-    """
-    Directly queries private search endpoints of novel sites (JieQi, YGBook, KuangXiang, etc.).
-    """
+    """Run the configured searches for a title."""
     SEARCH_ENDPOINTS = [
         # 1. 51read
         {
@@ -87,63 +81,33 @@ class DirectSiteSearchHub:
             'Accept-Language': 'zh-CN,zh;q=0.9',
         }
 
-    async def _query_single_site(
-        self,
-        client: httpx.AsyncClient,
-        site_cfg: Dict,
-        book_name: str
+    async def query_site(
+        self, client: httpx.AsyncClient, site_cfg: Dict, book_name: str,
     ) -> List[Tuple[str, str, str]]:
-        """
-        Queries a single direct novel site search endpoint.
-        Returns: [(book_title, matched_url, site_name), ...]
-        """
-        results: List[Tuple[str, str, str]] = []
+        """Return title, URL and site name. The caller handles provider failures."""
+        encoded = urllib.parse.quote(book_name, safe="", encoding="utf-8")
         try:
-            enc_utf8 = urllib.parse.quote(book_name, encoding="utf-8")
-            try:
-                enc_gbk = urllib.parse.quote(book_name, encoding="gbk")
-            except Exception:
-                enc_gbk = enc_utf8
-
-            target_url = site_cfg["url"].format(
-                encoded_utf8=enc_utf8,
-                encoded_gbk=enc_gbk
-            )
-
-            resp = await client.get(target_url, timeout=self.timeout)
-            if resp.status_code != 200:
-                return []
-
-            enc = site_cfg.get("encoding", "utf-8")
-            try:
-                html = resp.content.decode(enc, errors="replace")
-            except Exception:
-                html = resp.text
-
-            soup = BeautifulSoup(html, "html.parser")
-            seen_hrefs = set()
-
-            for a in soup.select(site_cfg.get("link_selector", "a")):
-                title_text = a.get_text(strip=True)
-                href = a.get("href", "")
-                if not href or href.startswith("javascript") or href.startswith("#"):
-                    continue
-
-                full_url = urllib.parse.urljoin(site_cfg["base_url"], href)
-                if full_url in seen_hrefs:
-                    continue
-                seen_hrefs.add(full_url)
-
-                # Match relevant title
-                clean_name = re.sub(r'[\(（《》）\s]', '', book_name)
-                clean_title = re.sub(r'[\(（《》）\s]', '', title_text)
-
-                if clean_name in clean_title or clean_title in clean_name:
-                    results.append((title_text, full_url, site_cfg["name"]))
-
-        except Exception:
-            pass
-
+            gbk = urllib.parse.quote(book_name, safe="", encoding="gbk")
+        except UnicodeEncodeError:
+            gbk = encoded
+        url = site_cfg["url"].format(encoded_utf8=encoded, encoded_gbk=gbk)
+        response = await client.get(url, timeout=self.timeout)
+        response.raise_for_status()
+        soup = BeautifulSoup(safe_decode_response(response), "html.parser")
+        results, seen = [], set()
+        clean_name = re.sub(r"[()（《》）\s]", "", book_name)
+        for node in soup.select(site_cfg.get("link_selector", "a")):
+            title = node.get_text(strip=True)
+            clean_title = re.sub(r"[()（《》）\s]", "", title)
+            if not clean_title or not clean_name or clean_name not in clean_title:
+                continue
+            href = node.get("href", "").strip()
+            if not href or href.startswith("#"):
+                continue
+            full_url = urllib.parse.urljoin(str(response.url), href)
+            if full_url.startswith(("http://", "https://")) and full_url not in seen:
+                seen.add(full_url)
+                results.append((title, full_url, site_cfg["name"]))
         return results
 
     async def search_all_direct_sites(self, book_name: str) -> List[str]:
@@ -152,9 +116,9 @@ class DirectSiteSearchHub:
         Returns sorted list of validated novel URLs.
         """
         candidates: List[str] = []
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=True) as client:
             tasks = [
-                self._query_single_site(client, cfg, book_name)
+                self.query_site(client, cfg, book_name)
                 for cfg in self.SEARCH_ENDPOINTS
             ]
             all_batches = await asyncio.gather(*tasks, return_exceptions=True)

@@ -3,6 +3,7 @@ Sogou Search Source.
 Searches Sogou for novel updates and extracts latest chapter information and links.
 """
 
+import logging
 import re
 import urllib.parse
 from typing import List
@@ -27,8 +28,7 @@ class SogouSearchSource(BaseSource):
             async with httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             ) as client:
                 resp = await client.get(url)
                 if resp.status_code != 200:
@@ -93,7 +93,9 @@ class SogouSearchSource(BaseSource):
                             source_name="搜狗聚合",
                             source_domain="sogou.com"
                         ))
-        except Exception:
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "搜索来源 %s 无法返回结果（%s）", self.domain, type(error).__name__
+            )
 
         return results

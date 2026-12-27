@@ -3,6 +3,7 @@ Search Engine Fallback Source (Bing).
 Retrieves novel latest chapters using search engine snippets and result pages.
 """
 
+import logging
 import re
 import urllib.parse
 from typing import List
@@ -27,8 +28,7 @@ class SearchEngineSource(BaseSource):
             async with httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             ) as client:
                 resp = await client.get(url)
                 if resp.status_code != 200:
@@ -93,8 +93,9 @@ class SearchEngineSource(BaseSource):
                         )
                         results.append(parsed_result)
 
-        except Exception as e:
-            # Silently catch network or parsing exceptions to avoid breaking the aggregator
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "搜索来源 %s 无法返回结果（%s）", self.domain, type(error).__name__
+            )
 
         return results

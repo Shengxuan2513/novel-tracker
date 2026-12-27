@@ -31,13 +31,10 @@ class RedirectResolver:
         if not url:
             return False
         parsed = urllib.parse.urlparse(url)
-        netloc = parsed.netloc.lower()
-        return (
-            "baidu.com" in netloc and "/link" in parsed.path
-        ) or (
-            "so.com" in netloc and "/link" in parsed.path
-        ) or (
-            "sogou.com" in netloc and "/link" in parsed.path
+        host = parsed.hostname or ""
+        return "/link" in parsed.path and any(
+            host == domain or host.endswith("." + domain)
+            for domain in ("baidu.com", "so.com", "sogou.com")
         )
 
     async def resolve_single_url(self, url: str, client: Optional[httpx.AsyncClient] = None) -> str:
@@ -59,8 +56,7 @@ class RedirectResolver:
             client = httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             )
             should_close = True
 
@@ -122,7 +118,8 @@ class RedirectResolver:
             if should_close:
                 await client.aclose()
 
-        self._cache[url] = resolved_url
+        if resolved_url != url:
+            self._cache[url] = resolved_url
         return resolved_url
 
     async def resolve_all(self, urls: List[str], concurrency: int = 12) -> List[str]:
@@ -138,8 +135,7 @@ class RedirectResolver:
         async with httpx.AsyncClient(
             headers=self.headers,
             timeout=self.timeout,
-            follow_redirects=True,
-            verify=False
+            follow_redirects=True
         ) as client:
             async def _worker(raw_url: str):
                 async with semaphore:

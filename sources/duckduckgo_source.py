@@ -2,6 +2,7 @@
 DuckDuckGo HTML Search Source.
 """
 
+import logging
 import re
 import urllib.parse
 from typing import List
@@ -26,8 +27,7 @@ class DuckDuckGoSearchSource(BaseSource):
             async with httpx.AsyncClient(
                 headers=self.headers,
                 timeout=self.timeout,
-                follow_redirects=True,
-                verify=False
+                follow_redirects=True
             ) as client:
                 resp = await client.post(url, data={"q": query})
                 if resp.status_code != 200:
@@ -100,7 +100,9 @@ class DuckDuckGoSearchSource(BaseSource):
                             source_name="DuckDuckGo",
                             source_domain="duckduckgo.com"
                         ))
-        except Exception:
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "搜索来源 %s 无法返回结果（%s）", self.domain, type(error).__name__
+            )
 
         return results
