@@ -5,16 +5,21 @@ from typing import Optional
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from core.catalog_quality import identity, known_author
-from core.exceptions import NetworkProbeError
+from core.exceptions import BookIdentityConflict, NetworkProbeError
+from core.parser import CHAPTER_NUMBER_PATTERN
 
 
+BOOK_IN_TITLE = re.compile(r"《((?:[^《》]|《[^《》]*》)+)》")
 _CHAPTER = re.compile(
-    r"第\s*[0-9〇零一二两三四五六七八九十百千万]+\s*[章节回集卷篇]"
+    rf"第\s*{CHAPTER_NUMBER_PATTERN}\s*[章节節回集卷篇]"
     r"|Chapter\s*\d+|^\d+(?:[.、]|\s+)"
-    r"|^(?:序章|楔子|引子|前言|尾声|番外|终章|大结局|完本感言|完结感言|后记)", re.I
+    r"|^(?:序章|楔子|引子|前言|尾[声聲]|番外|[终終]章|大[结結]局|完本感言|完[结結]感言|后记|後記)", re.I
 )
 _CHAPTER_NAV = re.compile(r"([上下])一?章(?:[：:].*)?")
-_PAGE_NAV = re.compile(r"(?:下一?页|后一页|nextpage|next)", re.I)
+_PAGE_NAV = re.compile(
+    r"(?:(?:请|請)?(?:点击|點擊)?(?:下一?[页頁]|[后後]一[页頁])(?:[继繼][续續][阅閱][读讀])?|nextpage|next)", re.I
+)
+_PREVIOUS = re.compile(r"(?:上一?[页頁]|前一[页頁]|prev(?:ious)?(?:page)?)", re.I)
 
 
 def chapter_label(text: str) -> bool:
@@ -56,7 +61,12 @@ def next_link(soup, current_url: str, kind: str) -> Optional[str]:
     """Distinguish the next catalog page, continuation page and next chapter."""
     for node in soup.find_all(["a", "link"]):
         label = control_label(node.get("aria-label") or node.get_text(strip=True))
-        if kind == "chapter":
+        if kind == "previous":
+            if not _PREVIOUS.fullmatch(label):
+                if ("prev" not in node.get("rel", []) or chapter_navigation(label)
+                        or chapter_label(label)):
+                    continue
+        elif kind == "chapter":
             match = _CHAPTER_NAV.fullmatch(label)
             if not match or match[1] != "下":
                 continue
@@ -84,7 +94,7 @@ def chapter_identity(soup) -> dict:
         if node:
             result[key] = node["content"].strip()
     if not result.get("title") and soup.title:
-        found = re.search(r"《([^》]+)》", soup.title.get_text(strip=True))
+        found = BOOK_IN_TITLE.search(soup.title.get_text(strip=True))
         if found:
             result["title"] = found[1]
     return result
@@ -98,7 +108,7 @@ def merge_identity(expected: dict, page: dict) -> None:
         if not candidate or candidate in ("未知小说", "未命名小说"):
             continue
         if previous and previous not in ("未知小说", "未命名小说") and previous != candidate:
-            raise NetworkProbeError(f"后续页面的{label}与当前书籍不一致，已停止获取。")
+            raise BookIdentityConflict(f"后续页面的{label}与当前书籍不一致，已停止获取。")
         if not previous or previous in ("未知小说", "未命名小说"):
             additions[field] = page[field]
     expected.update(additions)

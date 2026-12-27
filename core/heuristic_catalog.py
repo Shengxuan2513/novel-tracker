@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 
 from core.exceptions import NetworkProbeError
 from core.page_navigation import (
-    chapter_label, check_origin, control_label, merge_identity, navigation_url, next_link,
+    BOOK_IN_TITLE, chapter_label, check_origin, control_label, merge_identity, navigation_url, next_link,
 )
 from core.parser import SPECIAL_CHAPTERS, extract_chapter_number
 
@@ -71,7 +71,7 @@ class HeuristicCatalogExtractor:
 
         if not meta["title"] and soup.title:
             t = soup.title.get_text(strip=True)
-            m = re.search(r'《(.*?)》', t)
+            m = BOOK_IN_TITLE.search(t)
             if m:
                 meta["title"] = m.group(1)
             else:
@@ -95,7 +95,9 @@ class HeuristicCatalogExtractor:
             title = re.sub(r'^\s*\d+(?:\.\d+)?[万千]?字\s+', '', meta["title"]).strip()
             title = re.sub(r"[_\s-]*[（(]?(?:第\s*\d+\s*页|\d+\s*/\s*\d+)[）)]?$", "", title)
             title = re.sub(r'(?:最新章节|全文阅读|TXT下载|在线阅读|无弹窗|章节列表|章节目录|目录)$', '', title)
-            meta["title"] = title.rstrip(" _-").strip("《》")
+            title = title.rstrip(" _-")
+            wrapped = BOOK_IN_TITLE.fullmatch(title)
+            meta["title"] = wrapped[1] if wrapped else title
 
         if any(k in meta["author"] for k in ("实时更新", "网友提供", "同步", "免费", "章节")):
             meta["author"] = "未知"
@@ -117,7 +119,7 @@ class HeuristicCatalogExtractor:
         for node in anchors:
             href = node["href"]
             label = control_label(node.get_text(strip=True))
-            if re.fullmatch(r"上一?页|下一?页|后一页|Next(?:Page)?|Previous(?:Page)?|\d+", label, re.I):
+            if re.fullmatch(r"上一?[页頁]|下一?[页頁]|[后後]一[页頁]|Next(?:Page)?|Previous(?:Page)?|\d+", label, re.I):
                 continue
             if any(k in href for k in ("/mulu", "/catalog", "/chapters", "/zhangjie", "/dir")):
                 return navigation_url(node, current_url)
@@ -139,27 +141,14 @@ class HeuristicCatalogExtractor:
         results = []
         seen_urls = set()
 
-        containers = soup.find_all(["div", "ul", "dl", "section", "table"])
-        best_container = None
-        max_matches = 0
-
-        for container in containers:
-            links = container.find_all("a", href=True)
-            if len(links) < 5:
-                continue
-
-            chapter_matches = sum(chapter_label(link.get_text(strip=True)) for link in links)
-            if chapter_matches >= 5 and chapter_matches > max_matches:
-                max_matches = chapter_matches
-                best_container = container
-
-        search_scope = best_container if best_container else soup
-
-        for a in search_scope.find_all("a", href=True):
+        # Sibling lists often represent separate volumes. Keeping only the
+        # largest list silently loses the others. Exclude peripheral links when
+        # the main page itself has a chapter list.
+        anchors = soup.find_all("a", href=True)
+        candidates = [node for node in anchors if chapter_label(node.get_text(strip=True))]
+        primary = [node for node in candidates if not node.find_parent(["aside", "footer", "header", "nav"])]
+        for a in primary or candidates:
             txt = a.get_text(strip=True)
-            if not chapter_label(txt):
-                continue
-
             href = a["href"].strip()
             if href.lower().startswith("javascript:") or href.startswith("#") or not href:
                 continue
@@ -225,9 +214,32 @@ class HeuristicCatalogExtractor:
                 except httpx.HTTPError as error:
                     raise NetworkProbeError("无法打开完整目录，已停止提取。") from error
 
-            # 2. Extract chapters across paginated catalog pages
-            known_links = set()
+            # An index shared from a search result may start on a later page.
+            # Rewind first, then reuse pages already read on the way back.
             max_pages = 25
+            following = []
+            rewound = {current_url}
+            while True:
+                previous = next_link(soup, current_url, "previous")
+                if not previous:
+                    break
+                if previous in rewound or len(rewound) >= max_pages:
+                    raise NetworkProbeError("目录向前翻页形成循环或超出上限。")
+                following.append((current_url, soup))
+                try:
+                    response = await client.get(previous)
+                    response.raise_for_status()
+                except httpx.HTTPError as error:
+                    raise NetworkProbeError("无法读取目录上一页，已停止提取。") from error
+                current_url = urldefrag(str(response.url))[0]
+                check_origin(previous, current_url)
+                if current_url in rewound:
+                    raise NetworkProbeError("目录上一页重定向形成循环。")
+                rewound.add(current_url)
+                soup = BeautifulSoup(safe_decode_response(response), "html.parser")
+                merge_identity(book_meta, self.extract_novel_meta(soup))
+
+            known_links = set()
             current_page = 1
 
             while current_url and current_url not in visited_urls and current_page <= max_pages:
@@ -238,10 +250,16 @@ class HeuristicCatalogExtractor:
                 # A second volume may reuse a title at a distinct URL.
                 fresh_rows = [row for row in page_chapters if row[2] not in known_links]
                 next_url = self.find_next_page_link(soup, current_url)
-                if not fresh_rows and (current_page > 1 or next_url):
+                if not fresh_rows and (current_page > 1 or next_url or following):
                     raise NetworkProbeError(f"目录第 {current_page} 页未识别到新章节，已停止提取。")
                 known_links.update(row[2] for row in fresh_rows)
                 chapters.extend(fresh_rows)
+                if following:
+                    current_url, soup = following.pop()
+                    if next_url and next_url != current_url:
+                        raise NetworkProbeError("目录前后分页链接不一致，无法确认完整性。")
+                    current_page += 1
+                    continue
                 if not next_url:
                     break
                 if next_url in visited_urls or current_page >= max_pages:
@@ -266,7 +284,10 @@ class HeuristicCatalogExtractor:
         numbers = [row[3] for row in chapters if row[3] not in specials]
         if len(numbers) >= 2 and all(a > b for a, b in zip(numbers, numbers[1:])):
             chapters.reverse()
-        elif len(numbers) == len(chapters):
+        elif (len(numbers) == len(chapters) == len(set(numbers))
+              and all(number > 0 for number in numbers)):
+            # Local numbering may restart in each volume. Never interleave
+            # repeated chapter numbers from distinct volumes.
             chapters.sort(key=lambda row: row[3])
         final_chapters = [
             (index, title, url, number)

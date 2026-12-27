@@ -212,3 +212,66 @@ def test_failed_chapter_does_not_supply_book_identity():
     with pytest.raises(DataIncompleteError):
         run(read(), {"/one": chapter(1, body="过短")})
     assert book == {"title": "未知小说", "author": "未知"}
+
+
+def test_sibling_volumes_keep_every_chapter_and_ignore_sidebar():
+    def volume(title, numbers):
+        links = "".join(f'<li><a href="/chapter/{n}">第{n}章</a></li>' for n in numbers)
+        return f"<h2>{title}</h2><ul>{links}</ul>"
+
+    html = (volume("第一卷", range(1, 6)) + volume("第二卷", range(6, 12))
+            + '<aside><a href="/other">第100章 推荐</a></aside>')
+    (_, rows), _ = catalog(html)
+    assert [row[3] for row in rows] == list(range(1, 12))
+
+
+def test_restarted_volume_numbers_are_not_interleaved():
+    html = "".join(f'<ul><li><a href="/{volume}/{n}">第{n}章</a></li></ul>'
+                   for volume in (1, 2) for n in (1, 2))
+    (_, rows), _ = catalog(html)
+    assert [row[3] for row in rows] == [1, 2, 1, 2]
+
+
+@pytest.mark.parametrize("previous", [
+    '<a href="/one">上一頁</a>', '<a href="/one">上一页</a>',
+    '<a href="/one" aria-label="上页">←</a>', '<link rel="prev" href="/one">',
+])
+def test_starting_inside_catalog_rewinds_then_reuses_pages(previous):
+    first = '<a href="/a">第1章</a><a href="/two">下一頁</a>'
+    second = previous + '<a href="/b">第2章</a><a href="/three">下一頁</a>'
+    third = '<a href="/c">第3章</a>'
+    (_, rows), calls = run(HeuristicCatalogExtractor().discover_catalog("https://books.test/two"),
+                           {"/one": first, "/two": second, "/three": third})
+    assert [row[3] for row in rows] == [1, 2, 3]
+    assert calls == ["/two", "/one", "/three"]
+
+
+@pytest.mark.parametrize("previous_page", [
+    None, '<a href="/one">上一页</a><a href="/x">第1章</a>',
+    '<h1>风声</h1><a href="/x">第1章</a>',
+    '<a href="/other">下一页</a><a href="/x">第1章</a>',
+])
+def test_bad_previous_catalog_page_cannot_produce_full_book(previous_page):
+    with pytest.raises(NetworkProbeError):
+        catalog('<h1>雨声</h1><a href="/two">上一页</a><a href="/b">第2章</a>', previous_page)
+
+
+@pytest.mark.parametrize("label", ["点击下一页继续阅读", "下一頁", "請點擊下一頁繼續閱讀", "下一页继续阅读"])
+def test_continuation_buttons_must_include_second_half(label):
+    async def read():
+        async with httpx.AsyncClient() as client:
+            return await fetch_complete_chapter(client, FIRST, "第1章", Article())
+
+    part = "灯光渐渐暗下去，只留窗外的雨声。" * 20
+    text, calls = run(read(), {
+        "/one": chapter(1, navigation=f'<a href="/two">{label}</a>'),
+        "/two": chapter(1, body=part),
+    })
+    assert calls == ["/one", "/two"]
+    assert BODY in text and part in text
+
+
+@pytest.mark.parametrize("label", ["<title>《重读《春秋》》目录</title>", "<h1>重读《春秋》</h1>"])
+def test_inner_title_brackets_are_part_of_the_name(label):
+    (meta, _), _ = catalog(label + '<a href="/a">第1章</a>')
+    assert meta["title"] == "重读《春秋》"
