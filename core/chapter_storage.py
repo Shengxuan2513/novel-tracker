@@ -71,7 +71,9 @@ class ChapterStorage:
         return indices
 
     def get_chapter(self, book_name, index, author=""):
-        path = os.path.join(self.get_chapters_dir(book_name, author), f"{index:05d}.json")
+        # A cache miss must not create a book directory or touch it for every row.
+        path = os.path.join(self.base_storage_dir, self._get_book_key(book_name, author),
+                            "chapters", f"{index:05d}.json")
         try:
             with open(path, encoding="utf-8") as file:
                 data = json.load(file)

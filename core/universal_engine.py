@@ -29,7 +29,7 @@ from core.redirect_resolver import RedirectResolver
 from core.chapter_storage import ChapterStorage
 from core.chapter_fetcher import fetch_complete_chapter
 from core.chapter_workers import run_chapter_workers
-from core.safe_publish import capture_states, publish_outputs
+from core.safe_publish import capture_states, publish_async
 from pathlib import Path
 from core.paths import downloads_dir
 from core.export_guard import check_existing_exports, missing_format_warning
@@ -373,7 +373,9 @@ class UniversalNovelExtractor:
             validator = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
             cached = {}
             if known_author(book_author):
-                for index, title, url, number in target_chaps:
+                for position, (index, title, url, number) in enumerate(target_chaps):
+                    if position % 32 == 0:
+                        await asyncio.sleep(0)
                     row = self.storage.get_chapter(novel_name_for_tasks, index, book_author)
                     if self.storage.valid(row, title, self.pipeline.min_char_length, number):
                         try:
@@ -431,12 +433,13 @@ class UniversalNovelExtractor:
             # Validate the actual assembled rows, including cached and recovered ones.
             final_check = ContentFingerprintValidator(min_char_length=self.pipeline.min_char_length)
             for position, (idx, title, body) in enumerate(chapters_data):
-                if is_invalid_body(body):
-                    continue
+                if position % 32 == 0:
+                    await asyncio.sleep(0)
                 try:
                     final_check.validate_and_record(title, body)
                 except DataIncompleteError:
-                    chapters_data[position] = (idx, title, "【暂缺】")
+                    if not is_invalid_body(body):
+                        chapters_data[position] = (idx, title, "【暂缺】")
             quality = assess_catalog(target_chaps)
             if not quality.continuous:
                 book_meta["stop_reason"] = f"目录有 {quality.missing} 个缺号，{quality.repeated} 个重复章号"
@@ -472,12 +475,15 @@ class UniversalNovelExtractor:
                    for fmt in exporters if fmt in formats}
         if not targets:
             raise ValueError("请至少选择一种有效导出格式。")
-        check_existing_exports(targets.values(), book_title, author, len(chapters_data),
-                               chapter_titles=[row[1] for row in chapters_data])
-        expected = {path: initial_states.get(path) for path in targets.values()}
-        with publish_outputs(list(targets.values()), expected=expected) as staged:
+
+        def write_exports(staged):
+            check_existing_exports(targets.values(), book_title, author, len(chapters_data),
+                                   chapter_titles=[row[1] for row in chapters_data])
             for fmt, path in targets.items():
                 exporters[fmt].export(staged[path], book_meta, chapters_data, source_url)
+
+        expected = {path: initial_states.get(path) for path in targets.values()}
+        await publish_async(list(targets.values()), expected, write_exports)
         # Do not replace a good source after a partial task or rejected publication.
         if (chap_list and source_url and not partial and start_chapter == 1
                 and limit_chapters is None and book_meta.get("title")):

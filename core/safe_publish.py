@@ -1,4 +1,5 @@
 """Stage complete outputs, keep backups and restore originals on publish failure."""
+import asyncio
 import json
 import hashlib
 import os
@@ -82,7 +83,7 @@ def _process_lock(target):
 
 
 @contextmanager
-def publish_outputs(paths, expected=None):
+def publish_outputs(paths, expected=None, *, cancelled=None):
     """Expose temporary output paths; publish only after every export validates.
 
     Each replacement is atomic. An ordinary exception rolls the whole batch back.
@@ -99,6 +100,8 @@ def publish_outputs(paths, expected=None):
             staged[target] = _temporary(target)
         yield {str(target): str(staged[target]) for target in targets}
         for path in staged.values():
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError()
             _validate(path)
         with ExitStack() as locks:
             for target in sorted(targets):
@@ -118,6 +121,9 @@ def publish_outputs(paths, expected=None):
                     backup = _temporary(target)
                     backups[target] = backup
                     shutil.copyfile(original, backup)
+            # After this point finish the transaction, including rollback if needed.
+            if cancelled is not None and cancelled.is_set():
+                raise asyncio.CancelledError()
             for target, backup in backups.items():
                 os.replace(backup, str(target) + ".bak")
             try:
@@ -134,6 +140,27 @@ def publish_outputs(paths, expected=None):
     finally:
         for path in list(staged.values()) + list(originals.values()) + list(backups.values()):
             path.unlink(missing_ok=True)
+
+
+async def publish_async(paths, expected, write):
+    """Run slow formatting off the event loop and join even on cancellation.
+
+    A request to cancel before the first rename discards the staged files.
+    Once replacement starts, the caller receives the actual publication result.
+    """
+    cancelled = threading.Event()
+
+    def export():
+        with publish_outputs(paths, expected=expected, cancelled=cancelled) as staged:
+            write(staged)
+
+    future = asyncio.get_running_loop().run_in_executor(None, export)
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            cancelled.set()
+    return future.result()
 
 
 def capture_states(paths):
